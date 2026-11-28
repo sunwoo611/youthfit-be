@@ -29,6 +29,7 @@ from app.services.candidate_service import (
     resolve_conditions,
     search_candidates,
 )
+from app.services.query_interpretation import interpret_query
 from app.services.question_engine import apply_answer, select_questions
 from app.services.question_phrasing import phrase_questions
 
@@ -71,8 +72,9 @@ async def create_session(
     request: SessionCreateRequest,
     today: date,
 ) -> SessionResponse:
-    """후보 조회 → (연결 밖) 문구화 → INSERT. LLM 대기 중에는 DB 연결을 잡지 않는다."""
-    conditions = resolve_conditions(request)
+    """질의 해석 → 후보 조회 → (연결 밖) 문구화 → INSERT. LLM 대기 중에는 DB 연결을 잡지 않는다."""
+    llm_hints = await interpret_query(llm, request.query)
+    conditions = resolve_conditions(request, llm_hints)
     async with connect() as conn:
         # 일부 시군구 정책은 정렬상 상위 50 밖에 몰리므로 질문은 전체 후보로 고른다.
         rows = await fetch_policy_rows(conn, conditions, today, limit=None)

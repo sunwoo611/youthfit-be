@@ -39,6 +39,24 @@ def test_age(query: str, age: int | None):
     assert extract_hints(query).age == age
 
 
+@pytest.mark.parametrize(
+    ("query", "age"),
+    [
+        ("스물다섯인데 취업 준비 중", 25),
+        ("스물한 살 대학생", 21),
+        ("스무 살이에요", 20),
+        ("서른 살 직장인", 30),
+        ("나이 29, 충남 천안", 29),
+        ("나이: 31", 31),
+        ("서른 넘은 프리랜서입니다", None),
+        ("스물 정도", None),
+        ("스무 명이 모이는 모임", None),
+    ],
+)
+def test_age_korean_and_labeled(query: str, age: int | None):
+    assert extract_hints(query).age == age
+
+
 def test_employment_first_mention_wins():
     hints = extract_hints("직장 다니다 그만두고 창업 준비 중")
     assert hints.employment_status is EmploymentStatus.EMPLOYED

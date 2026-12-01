@@ -10,6 +10,7 @@ from app.services.candidate_service import resolve_conditions
 from app.services.query_hints import QueryHints, extract_hints, merge_llm_hints
 from app.services.query_interpretation import (
     MAX_INTERESTS,
+    LlmEmployment,
     LlmInterest,
     LlmQueryHints,
     interpret_query,
@@ -38,9 +39,13 @@ def _hints(
     employment_evidence: str = "",
     interests: list[tuple[Interest, str]] | None = None,
 ) -> LlmQueryHints:
+    emp = (
+        None
+        if employment is None
+        else LlmEmployment(status=employment, evidence=employment_evidence)
+    )
     return LlmQueryHints(
-        employment_evidence=employment_evidence,
-        employment_status=employment,
+        employment=emp,
         interests=[LlmInterest(interest=i, evidence=e) for i, e in interests or []],
     )
 

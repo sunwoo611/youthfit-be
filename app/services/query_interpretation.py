@@ -24,16 +24,17 @@ SYSTEM_PROMPT = """\
 너는 청년 정책 추천 서비스의 질의 해석기다. 사용자 문장(query)에서 두 가지만 뽑는다.
 값마다 query 에 적힌 **그대로의 구절**(evidence)을 함께 쓴다. 구절을 댈 수 없으면 값을 비운다.
 
-employment_status: 사용자의 **현재** 취업 상태. 아래 값 중 하나, 말하지 않았으면 null.
+employment: 사용자의 **현재** 취업 상태. 말하지 않았으면 null.
+객체면 status 와 evidence 를 함께 쓴다. evidence 는 query 부분 문자열이고 비울 수 없다.
 - employed: 회사·직장에 다니는 중
-- unemployed: 일이 없는 상태. 구직·취업 준비·퇴사 후 쉬는 중·졸업 후 일을 구하는 중 포함
+- unemployed: 일이 없는 상태. 구직·취업 준비·퇴사 후 쉬는 중·졸업 후 일을 구하는 중 포함.
+  "안 돼서"·"못 해서" 같은 부정 표현도 unemployed 이고, evidence 에 그 구절을 그대로 넣는다.
 - self_employed: 자영업
 - freelancer: 프리랜서
 - day_laborer: 일용직
 - founder: 창업했거나 창업을 준비하는 중
 - short_term: 단기·계약직
 - farmer: 농업·귀농
-employment_evidence: employment_status 의 근거 구절. null 이면 빈 문자열.
 
 interests: 사용자가 지원받고 싶다고 말한 분야. 아래 값만, 최대 3개, 없으면 빈 목록.
 - housing: 사는 집(월세·전세·보증금·주거·독립·이사). 사무실·점포 같은 영업 공간은 아니다
@@ -60,9 +61,13 @@ class LlmInterest(BaseModel):
     interest: Interest
 
 
+class LlmEmployment(BaseModel):
+    evidence: str
+    status: EmploymentStatus
+
+
 class LlmQueryHints(BaseModel):
-    employment_evidence: str
-    employment_status: EmploymentStatus | None
+    employment: LlmEmployment | None
     interests: list[LlmInterest]
 
 
@@ -92,15 +97,23 @@ async def interpret_query(llm: LlmClient | None, query: str | None) -> QueryHint
     except LlmError as exc:
         logger.warning("질의 해석 LLM 실패, 규칙 결과만 사용: %s", exc)
         return None
-    employment = output.employment_status
-    if employment is not None and not _grounded(output.employment_evidence, query):
-        logger.info("질의 해석: 취업상태 %s 의 근거 구절이 질의에 없어 버림", employment.value)
-        employment = None
+    employment: EmploymentStatus | None = None
+    if output.employment is not None:
+        if _grounded(output.employment.evidence, query):
+            employment = output.employment.status
+        else:
+            logger.info(
+                "질의 해석: 취업상태 %s 의 근거 구절이 질의에 없어 버림 (evidence=%r)",
+                output.employment.status.value,
+                output.employment.evidence,
+            )
     interests: list[Interest] = []
     for item in output.interests:
         if not _grounded(item.evidence, query):
             logger.info(
-                "질의 해석: 관심분야 %s 의 근거 구절이 질의에 없어 버림", item.interest.value
+                "질의 해석: 관심분야 %s 의 근거 구절이 질의에 없어 버림 (evidence=%r)",
+                item.interest.value,
+                item.evidence,
             )
             continue
         interests.append(item.interest)

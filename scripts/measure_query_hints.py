@@ -57,15 +57,18 @@ FIELDS = ("age", "sido", "employment", "interests")
 
 
 class DropCounter(logging.Handler):
-    """서버가 근거 구절 없음으로 버린 값의 수."""
+    """서버가 근거 구절 없음으로 버린 값의 수와 메시지."""
 
     def __init__(self) -> None:
         super().__init__(level=logging.INFO)
         self.count = 0
+        self.messages: list[str] = []
 
     def emit(self, record: logging.LogRecord) -> None:
-        if "근거 구절이 질의에 없어 버림" in record.getMessage():
+        message = record.getMessage()
+        if "근거 구절이 질의에 없어 버림" in message:
             self.count += 1
+            self.messages.append(message)
 
 
 async def main(cases: list[Case], use_llm: bool, repeat: int) -> None:
@@ -117,6 +120,8 @@ async def main(cases: list[Case], use_llm: bool, repeat: int) -> None:
     failed = sum(1 for results in answers.values() for r in results if r is None)
     print(f"\nLLM 호출 실패(규칙 폴백) {failed}/{total * repeat}")
     print(f"근거 구절이 없어 서버가 버린 값 {drops.count}개 (질의 {total * repeat}회 중)")
+    for message in drops.messages:
+        print(f"  - {message}")
     latencies = sorted(u.latency_ms for u in recorder.usages)
     if latencies:
         p95 = latencies[min(len(latencies) - 1, int(len(latencies) * 0.95))]
@@ -151,5 +156,14 @@ if __name__ == "__main__":
     parser.add_argument("--llm", action="store_true")
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--set", choices=("dev", "holdout"), default="dev")
+    parser.add_argument(
+        "--contains",
+        help="질의에 이 문자열이 포함된 케이스만 측정(원인 확인용)",
+    )
     args = parser.parse_args()
-    asyncio.run(main(DEV_CASES if args.set == "dev" else HOLDOUT_CASES, args.llm, args.repeat))
+    cases = DEV_CASES if args.set == "dev" else HOLDOUT_CASES
+    if args.contains:
+        cases = [case for case in cases if args.contains in case[0]]
+        if not cases:
+            raise SystemExit(f"--contains={args.contains!r} 에 맞는 질의가 없다")
+    asyncio.run(main(cases, args.llm, args.repeat))

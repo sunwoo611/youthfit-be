@@ -13,7 +13,7 @@ from app.core.database import ConnectionFactory
 from app.llm.client import LlmError, Usage
 from app.schemas.candidates import EmploymentStatus, Interest
 from app.schemas.sessions import SessionCreateRequest
-from app.services.query_interpretation import LlmInterest, LlmQueryHints
+from app.services.query_interpretation import LlmEmployment, LlmInterest, LlmQueryHints
 from app.services.question_phrasing import LlmPhrasedQuestion, LlmPhrasedQuestions
 from app.services.session_service import create_session
 from tests.test_candidates import TODAY
@@ -40,9 +40,7 @@ class OrderedLlm:
         interpret_error: bool = False,
         wait_for_phrasing: bool = True,
     ) -> None:
-        self.hints = hints or LlmQueryHints(
-            employment_evidence="", employment_status=None, interests=[]
-        )
+        self.hints = hints or LlmQueryHints(employment=None, interests=[])
         self.interpret_error = interpret_error
         self.wait_for_phrasing = wait_for_phrasing
         self.phrasing_started = asyncio.Event()
@@ -86,8 +84,7 @@ async def test_interpretation_failure_still_uses_the_early_phrasing(db_conn: Asy
 async def test_changed_conditions_reuse_phrasing_when_questions_match(db_conn: AsyncConnection):
     await _insert_mixed(db_conn)
     hints = LlmQueryHints(
-        employment_evidence="취준생",
-        employment_status=EmploymentStatus.EMPLOYED,
+        employment=LlmEmployment(status=EmploymentStatus.EMPLOYED, evidence="취준생"),
         interests=[],
     )
     llm = OrderedLlm(hints)
@@ -104,8 +101,7 @@ async def test_changed_questions_are_not_stale(db_conn: AsyncConnection):
     # 관심분야를 housing 으로 바꾸면 시험용 정책(주거 분류 없음)이 모두 빠져 질문이 사라진다.
     # 규칙 조건으로 먼저 문구화한 결과가 새어 나오면 안 된다.
     hints = LlmQueryHints(
-        employment_evidence="",
-        employment_status=None,
+        employment=None,
         interests=[LlmInterest(interest=Interest.HOUSING, evidence="취준생")],
     )
     llm = OrderedLlm(hints)

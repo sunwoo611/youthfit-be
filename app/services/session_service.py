@@ -2,8 +2,11 @@
 
 답은 저장된 질문의 선택지와 대조한 값만 받는다. 재조회 기준일은 세션 생성일(`as_of`)이다.
 생성 시 LLM 문구화는 DB 연결 밖에서 돌리고, 실패하면 템플릿 질문을 저장한다.
+질의 해석(LLM)을 기다리는 동안 규칙 조건으로 문구화를 먼저 시작하고,
+해석 뒤 질문이 같으면 그 결과를 재사용한다.
 """
 
+import asyncio
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import date, timedelta
@@ -66,23 +69,68 @@ def _policy_ids(candidates: CandidateResponse) -> list[str]:
     return [item.plcy_no for item in candidates.policies.items]
 
 
+async def _fetch_template_questions(
+    connect: ConnectionFactory, conditions: AppliedConditions, today: date
+) -> tuple[list[Question], CandidateResponse]:
+    async with connect() as conn:
+        # 일부 시군구 정책은 정렬상 상위 50 밖에 몰리므로 질문은 전체 후보로 고른다.
+        rows = await fetch_policy_rows(conn, conditions, today, limit=None)
+        return select_questions(rows, conditions), build_response(conditions, today, rows)
+
+
+def _phrasing_key(questions: Sequence[Question]) -> list[tuple[str, str, str]]:
+    """문구화 프롬프트에 들어가는 항목(id·변수·템플릿 text). 같으면 문구화 결과를 재사용한다."""
+    return [(question.id, question.variable.value, question.text) for question in questions]
+
+
+def _reuse_phrased(template: Sequence[Question], phrased: Sequence[Question]) -> list[Question]:
+    """선택지·제거 수는 새 템플릿 값을 쓰고 text 만 문구화 결과를 가져온다."""
+    return [
+        question.model_copy(update={"text": done.text})
+        for question, done in zip(template, phrased, strict=True)
+    ]
+
+
 async def create_session(
     connect: ConnectionFactory,
     llm: LlmClient | None,
     request: SessionCreateRequest,
     today: date,
 ) -> SessionResponse:
-    """질의 해석 → 후보 조회 → (연결 밖) 문구화 → INSERT. LLM 대기 중에는 DB 연결을 잡지 않는다."""
-    llm_hints = await interpret_query(llm, request.query)
-    conditions = resolve_conditions(request, llm_hints)
-    async with connect() as conn:
-        # 일부 시군구 정책은 정렬상 상위 50 밖에 몰리므로 질문은 전체 후보로 고른다.
-        rows = await fetch_policy_rows(conn, conditions, today, limit=None)
-        template_questions = select_questions(rows, conditions)
-        candidates = build_response(conditions, today, rows)
-        policy_ids = _policy_ids(candidates)
+    """질의 해석 ∥ (규칙 조건 후보 조회 → 문구화) → 필요하면 다시 → INSERT.
 
-    questions = await phrase_questions(llm, request.query, template_questions)
+    질의 해석과 문구화가 LLM 을 두 번 순차로 부르면 느리므로, 해석을 기다리는 동안 규칙 조건으로
+    질문을 만들어 문구화를 먼저 시작한다. 해석 결과가 조건을 바꾸지 않았거나 바뀌어도 문구화
+    입력(id·변수·text)이 같으면 그 결과를 쓰고, 다르면 새 질문으로 다시 문구화한다(느려질 뿐 결과는
+    같다). LLM 대기 중에는 DB 연결을 잡지 않는다.
+    """
+    rule_conditions = resolve_conditions(request)
+    hints_task = asyncio.create_task(interpret_query(llm, request.query))
+    phrase_task: asyncio.Task[list[Question]] | None = None
+    try:
+        rule_questions, rule_candidates = await _fetch_template_questions(
+            connect, rule_conditions, today
+        )
+        phrase_task = asyncio.create_task(phrase_questions(llm, request.query, rule_questions))
+        conditions = resolve_conditions(request, await hints_task)
+        if conditions == rule_conditions:
+            candidates = rule_candidates
+            questions = await phrase_task
+        else:
+            template_questions, candidates = await _fetch_template_questions(
+                connect, conditions, today
+            )
+            if _phrasing_key(template_questions) == _phrasing_key(rule_questions):
+                questions = _reuse_phrased(template_questions, await phrase_task)
+            else:
+                phrase_task.cancel()
+                questions = await phrase_questions(llm, request.query, template_questions)
+    finally:
+        pending = [task for task in (hints_task, phrase_task) if task is not None]
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+    policy_ids = _policy_ids(candidates)
 
     async with connect() as conn:
         created = (

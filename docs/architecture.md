@@ -107,7 +107,7 @@ sequenceDiagram
 | `app/services/recommendation_service.py` | 최종 후보 상위 5건 선정 사유: 프롬프트 구성, LLM 출력 `plcy_no` 대조·URL/날짜 정리, SQL이 보장하는 자격만 쓰는 템플릿 사유, 세션 캐시(리비전 조건부 저장), `exclude`·`has_more`(상위 50 풀, exclude 시 부분 재사용·미저장), 읽기·LLM·쓰기 분리. 프롬프트 원문은 필드별 상한·설명 중복 제거·압축 JSON (근거: `decisions/011`, `014`, `015`) |
 | `app/llm/client.py` | `LlmClient` 프로토콜과 `OpenAIClient`(Pydantic 구조화 출력, 재시도 포함 전체 시간 한도, 모든 실패를 `LlmError`로 통일, 토큰·지연 로그). `OPENAI_BASE_URL`이 있으면 그 호스트(BAZE 등 OpenAI 호환 게이트웨이). 키가 없으면 `None` |
 | `app/services/query_hints.py` | 자연어 질의에서 지역·취업상태·나이(숫자·한글 수사)·관심분야 규칙 사전 추출 (LLM 미사용), LLM 결과와의 병합(`merge_llm_hints`) |
-| `app/services/query_interpretation.py` | 세션 생성 시 LLM이 취업상태·관심분야만 enum으로 추출. 키 없음·실패면 `None`으로 규칙만 사용 (근거: `decisions/018`) |
+| `app/services/query_interpretation.py` | 세션 생성 시 LLM이 취업상태·관심분야만 enum+원문 근거 구절로 추출. 취업은 `{status, evidence}` 객체. 근거 없으면 해당 값 버림. 키 없음·실패면 `None`으로 규칙만 사용 (근거: `decisions/018`, `019`, `021`) |
 | `app/core/config.py` | `pydantic-settings` 기반 설정 (CORS 허용 출처, `postgres://`·`sslmode` URL을 asyncpg 형식으로 변환) |
 | `app/core/database.py` | SQLAlchemy async 엔진 (DATABASE_URL 있을 때만 생성). 호출마다 짧은 트랜잭션을 여는 `ConnectionFactory` 타입 (선정 사유 경로의 `get_db_connector`가 사용) |
 | `app/core/logging_config.py` | `app` 로거를 INFO로 열고 핸들러가 없을 때만 stderr 핸들러 추가. uvicorn 기본 설정이 `uvicorn` 로거만 잡아 LLM 토큰 사용량 로그가 버려지던 문제 대응 |

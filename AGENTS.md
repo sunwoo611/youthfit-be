@@ -45,4 +45,5 @@ uv run ruff check .
 LLM 질의 해석(2026-11-28): 세션 생성 시 취업상태·관심분야를 LLM이 enum으로 추출해 규칙과 병합(30건×3회 취업상태 80→100%·관심분야 83→89%, 지연 약 +1초, 낙관적 수치), 측정 `scripts/measure_query_hints.py --llm`, `docs/decisions/018-llm-query-interpretation.md`, `docs/journal/2026-11-28-query-interpretation.md`.
 질의 해석 근거 구절 검증·평가 세트 분리(2026-12-01): LLM이 값마다 원문 근거 구절을 내고 서버가 검증, 개발용 30건·검증용 24건 분리(검증용 취업상태 67→100%·관심분야 75→86%), `docs/decisions/019-query-interpretation-evidence.md`, `docs/journal/2026-12-01-query-interpretation-evidence.md`.
 세션 생성 지연(2026-12-01): 해석과 문구화를 동시에 시작해 같은 시간대 A/B 중앙값 3.1→1.9초(-38%), 해석 뒤 질문이 달라지면 문구화를 다시 함(31%), `docs/decisions/020-concurrent-interpretation-and-phrasing.md`. 019의 "근거 구절 때문에 느려졌다"는 해석은 020에서 정정.
+취업상태 근거 탈락(2026-12-01): `"취업이 안 돼서…"`는 `unemployed`+빈 evidence로 버려지던 것을 `{status, evidence}` 묶음으로 고쳐 개발용 탈락 4→0·취업상태 97→100%, `docs/decisions/021-nested-employment-evidence.md`, `docs/journal/2026-12-01-employment-evidence-drop.md`.
 다음: FE 연동(9주차).

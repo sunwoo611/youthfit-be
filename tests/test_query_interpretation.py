@@ -10,6 +10,7 @@ from app.services.candidate_service import resolve_conditions
 from app.services.query_hints import QueryHints, extract_hints, merge_llm_hints
 from app.services.query_interpretation import (
     MAX_INTERESTS,
+    LlmInterest,
     LlmQueryHints,
     interpret_query,
 )
@@ -32,8 +33,20 @@ class FakeLlm:
         return self.output, USAGE
 
 
+def _hints(
+    employment: EmploymentStatus | None = None,
+    employment_evidence: str = "",
+    interests: list[tuple[Interest, str]] | None = None,
+) -> LlmQueryHints:
+    return LlmQueryHints(
+        employment_evidence=employment_evidence,
+        employment_status=employment,
+        interests=[LlmInterest(interest=i, evidence=e) for i, e in interests or []],
+    )
+
+
 async def test_no_llm_or_blank_query_skips_call():
-    llm = FakeLlm(LlmQueryHints(employment_status=None, interests=[]))
+    llm = FakeLlm(_hints())
     assert await interpret_query(None, "서울 취준생") is None
     for query in (None, "", "   "):
         assert await interpret_query(llm, query) is None
@@ -45,23 +58,53 @@ async def test_llm_error_falls_back_to_none():
 
 
 async def test_returns_hints_with_interest_cap_and_dedupe():
-    output = LlmQueryHints(
-        employment_status=EmploymentStatus.FOUNDER,
-        interests=[
-            Interest.HOUSING,
-            Interest.HOUSING,
-            Interest.JOBS,
-            Interest.FINANCE,
-            Interest.EDUCATION,
+    query = "창업 준비 중이고 월세 대출 교육이 부담돼요"
+    output = _hints(
+        EmploymentStatus.FOUNDER,
+        "창업 준비 중",
+        [
+            (Interest.HOUSING, "월세"),
+            (Interest.HOUSING, "월세"),
+            (Interest.JOBS, "창업"),
+            (Interest.FINANCE, "대출"),
+            (Interest.EDUCATION, "교육"),
         ],
     )
-    hints = await interpret_query(FakeLlm(output), "창업 준비 중이고 월세가 부담돼요")
+    hints = await interpret_query(FakeLlm(output), query)
     assert hints is not None
     assert hints.employment_status is EmploymentStatus.FOUNDER
     assert hints.interests == (Interest.HOUSING, Interest.JOBS, Interest.FINANCE)
     assert len(hints.interests) <= MAX_INTERESTS
     assert hints.age is None
     assert hints.sido_code is None
+
+
+async def test_values_without_grounded_evidence_are_dropped():
+    query = "회사 퇴사하고 쉬는 중인데 지원금 있나요"
+    output = _hints(
+        EmploymentStatus.UNEMPLOYED,
+        "취업 준비 중",  # 질의에 없는 구절
+        [(Interest.WELFARE, "지원금"), (Interest.HOUSING, ""), (Interest.FINANCE, "목돈")],
+    )
+    hints = await interpret_query(FakeLlm(output), query)
+    assert hints is not None
+    assert hints.employment_status is None
+    assert hints.interests == (Interest.WELFARE,)
+
+
+async def test_evidence_ignores_spacing_differences():
+    output = _hints(EmploymentStatus.UNEMPLOYED, "쉬는중", [(Interest.JOBS, "일 구하는 중")])
+    hints = await interpret_query(FakeLlm(output), "졸업하고 쉬는 중인데 일구하는중이에요")
+    assert hints is not None
+    assert hints.employment_status is EmploymentStatus.UNEMPLOYED
+    assert hints.interests == (Interest.JOBS,)
+
+
+async def test_null_employment_needs_no_evidence():
+    hints = await interpret_query(FakeLlm(_hints()), "월세가 궁금해요")
+    assert hints is not None
+    assert hints.employment_status is None
+    assert hints.interests == ()
 
 
 def test_merge_prefers_llm_for_employment_and_interests_only():

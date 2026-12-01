@@ -69,7 +69,10 @@ class FakeLlm:
 
     async def parse(self, system: str, user: str, schema: type[BaseModel]) -> tuple[Any, Usage]:
         if schema is LlmQueryHints:  # 질의 해석은 규칙 결과만 쓰도록 비워 둔다
-            return LlmQueryHints(employment_status=None, interests=[]), USAGE
+            return (
+                LlmQueryHints(employment_evidence="", employment_status=None, interests=[]),
+                USAGE,
+            )
         self.prompts.append(user)
         if self.error:
             raise LlmError("LLM 호출 시간 초과 (15초)")

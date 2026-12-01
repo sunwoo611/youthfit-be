@@ -40,7 +40,7 @@ from app.schemas.candidates import (
     School,
 )
 from app.services.policy_status import Availability
-from app.services.query_hints import extract_hints
+from app.services.query_hints import QueryHints, extract_hints, merge_llm_hints
 from app.services.region_scope import (
     basic_local_org_expr,
     effective_national_expr,
@@ -179,9 +179,14 @@ def policy_official_link(
     return ONTONG_DETAIL_URL.format(plcy_no), LinkSource.ONTONG_DETAIL
 
 
-def resolve_conditions(request: CandidateRequest) -> AppliedConditions:
-    """명시한 필드가 우선이고, 비어 있는 필드만 query 추출값으로 채운다."""
-    hints = extract_hints(request.query)
+def resolve_conditions(
+    request: CandidateRequest, llm_hints: QueryHints | None = None
+) -> AppliedConditions:
+    """명시한 필드가 우선이고, 비어 있는 필드만 query 추출값으로 채운다.
+
+    `llm_hints` 는 세션 생성 때만 넘긴다(LLM 질의 해석). 후보 API 는 규칙 추출만 쓴다.
+    """
+    hints = merge_llm_hints(extract_hints(request.query), llm_hints)
     from_query: list[str] = []
     age, sido, employment = request.age, request.sido_code, request.employment_status
     interests = list(dict.fromkeys(request.interests))

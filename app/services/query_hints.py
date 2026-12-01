@@ -1,7 +1,7 @@
 """자연어 질의에서 지역·취업상태·나이·관심분야를 규칙 사전으로 보조 추출한다. LLM 은 쓰지 않는다."""
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TypeVar
 
 from app.schemas.candidates import EmploymentStatus, Interest
@@ -63,6 +63,17 @@ INTEREST_KEYWORDS: dict[Interest, tuple[str, ...]] = {
 }
 
 _AGE = re.compile(r"(?:만\s*)?(?<!\d)(\d{2})\s*(?:살|세)")
+# "나이 29", "나이: 29"처럼 단위 없이 쓰는 경우
+_AGE_LABELED = re.compile(r"나이\s*[:은는]?\s*(?<!\d)(\d{2})(?!\d)")
+# "스물다섯", "스물한 살"처럼 한글 수사. "서른 넘은"처럼 일의 자리·'살'이 없으면 나이로 보지 않는다.
+_KOREAN_AGE = re.compile(
+    r"(스물|스무|서른|마흔)\s*(하나|한|둘|두|셋|세|넷|네|다섯|여섯|일곱|여덟|아홉)?\s*(살|세)?"
+)
+_TENS = {"스물": 20, "스무": 20, "서른": 30, "마흔": 40}
+_UNITS = {
+    "하나": 1, "한": 1, "둘": 2, "두": 2, "셋": 3, "세": 3, "넷": 4, "네": 4,
+    "다섯": 5, "여섯": 6, "일곱": 7, "여덟": 8, "아홉": 9,
+}  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -78,12 +89,40 @@ def _first_match(text: str, table: dict[str, _V]) -> _V | None:
     return min(hits, key=lambda hit: hit[0])[1] if hits else None
 
 
+def _extract_age(query: str) -> int | None:
+    for pattern in (_AGE, _AGE_LABELED):
+        if match := pattern.search(query):
+            return int(match.group(1))
+    for match in _KOREAN_AGE.finditer(query):
+        tens, unit, suffix = match.groups()
+        if unit is None and suffix is None:
+            continue
+        if tens == "스무" and unit is not None:  # 스무는 '스무 살'로만 쓴다
+            continue
+        return _TENS[tens] + (_UNITS[unit] if unit else 0)
+    return None
+
+
+def merge_llm_hints(rules: QueryHints, llm: QueryHints | None) -> QueryHints:
+    """취업상태·관심분야는 LLM 값이 있으면 규칙을 덮어쓰고, 없으면 규칙 값을 둔다.
+
+    규칙은 부정·과거형을 못 읽어 첫 키워드를 쓰므로(예: "직장 다니다 그만두고 창업") 문맥을
+    읽은 LLM 을 앞세운다. 나이·시도는 규칙만 쓴다.
+    """
+    if llm is None:
+        return rules
+    return replace(
+        rules,
+        employment_status=llm.employment_status or rules.employment_status,
+        interests=llm.interests or rules.interests,
+    )
+
+
 def extract_hints(query: str | None) -> QueryHints:
     if not query or not query.strip():
         return QueryHints()
-    age_match = _AGE.search(query)
     return QueryHints(
-        age=int(age_match.group(1)) if age_match else None,
+        age=_extract_age(query),
         sido_code=_first_match(query, SIDO_KEYWORDS),
         employment_status=_first_match(query, EMPLOYMENT_KEYWORDS),
         interests=tuple(

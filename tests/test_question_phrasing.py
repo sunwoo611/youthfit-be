@@ -24,6 +24,7 @@ from app.main import app
 from app.schemas.candidates import AppliedConditions, Marriage
 from app.schemas.sessions import Answer, Question, QuestionOption, QuestionVariable
 from app.services import question_phrasing as svc
+from app.services.query_interpretation import LlmQueryHints
 from app.services.question_phrasing import LlmPhrasedQuestion, LlmPhrasedQuestions
 from app.services.session_service import apply_answers
 from tests.test_candidates import TODAY
@@ -67,6 +68,11 @@ class FakeLlm:
         self.prompts: list[str] = []
 
     async def parse(self, system: str, user: str, schema: type[BaseModel]) -> tuple[Any, Usage]:
+        if schema is LlmQueryHints:  # 질의 해석은 규칙 결과만 쓰도록 비워 둔다
+            return (
+                LlmQueryHints(employment=None, interests=[]),
+                USAGE,
+            )
         self.prompts.append(user)
         if self.error:
             raise LlmError("LLM 호출 시간 초과 (15초)")

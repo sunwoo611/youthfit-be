@@ -6,7 +6,13 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.ingest import codes, sigungu
-from app.schemas.candidates import AppliedConditions, IncomeBucket, Marriage, School
+from app.schemas.candidates import (
+    AppliedConditions,
+    CandidateRequest,
+    IncomeBucket,
+    Marriage,
+    School,
+)
 from app.schemas.sessions import QuestionVariable
 from app.services import question_engine
 from app.services.candidate_service import (
@@ -16,7 +22,9 @@ from app.services.candidate_service import (
     SCHOOL_CODE,
     is_family_only_name,
     policy_query,
+    resolve_conditions,
 )
+from app.services.query_hints import extract_hints
 from app.services.question_engine import (
     REGISTRY,
     SIDO_VARIABLE,
@@ -168,6 +176,55 @@ def test_sido_is_fixed_first_when_unknown():
     assert questions[0].options == SIDO_VARIABLE.options(_conditions(sido_code=None))
     assert {opt.value for opt in questions[0].options} == set(codes.SIDO)
     assert QuestionVariable.SIGUNGU not in [q.variable for q in questions]
+
+
+def test_ambiguous_place_replaces_sido_question():
+    hints = extract_hints("광주에서 일하는 직장인")
+    questions = select_questions(
+        _mixed_rows(), _conditions(sido_code=None), place_choices=hints.place_choices
+    )
+    assert questions[0].variable is QuestionVariable.PLACE
+    assert questions[0].affected == 0
+    assert {option.label for option in questions[0].options} == {
+        place.label for place in hints.place_choices
+    }
+    assert QuestionVariable.SIDO not in [question.variable for question in questions]
+    gwangju = next(option for option in questions[0].options if "광주시" in option.label)
+    answered = apply_answer(_conditions(sido_code=None), QuestionVariable.PLACE, gwangju.value)
+    assert answered.sido_code == "41"
+    assert "41610" in answered.sigungu_codes
+
+
+@pytest.mark.parametrize("query", ["광주에서 일해요", "중구에 살아요", "고성에 살아요"])
+def test_ambiguous_names_ask_only_those_places(query: str):
+    hints = extract_hints(query)
+    questions = select_questions(
+        _mixed_rows(), _conditions(sido_code=None), place_choices=hints.place_choices
+    )
+    assert questions[0].variable is QuestionVariable.PLACE
+    assert len(questions[0].options) == len(hints.place_choices)
+    assert QuestionVariable.SIDO not in [question.variable for question in questions]
+    for option in questions[0].options:
+        answered = apply_answer(_conditions(sido_code=None), QuestionVariable.PLACE, option.value)
+        assert answered.sido_code == option.value.split("|", 1)[0]
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["강남구에 살아요", "해운대구", "청주에 살아요", "분당구에 살아요"],
+)
+def test_unique_place_skips_region_questions(query: str):
+    conditions = resolve_conditions(CandidateRequest(query=query))
+    variables = _variables(_mixed_rows(), conditions)
+    assert QuestionVariable.SIDO not in variables
+    assert QuestionVariable.SIGUNGU not in variables
+    assert QuestionVariable.PLACE not in variables
+
+
+def test_abroad_does_not_ask_sido():
+    questions = select_questions(_mixed_rows(), _conditions(sido_code=None), skip_sido=True)
+    assert QuestionVariable.SIDO not in [question.variable for question in questions]
+    assert QuestionVariable.PLACE not in [question.variable for question in questions]
 
 
 def test_sido_fixed_question_counts_toward_max(monkeypatch: pytest.MonkeyPatch):

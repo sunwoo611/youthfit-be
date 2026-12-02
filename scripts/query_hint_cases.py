@@ -28,7 +28,7 @@ DEV_CASES: list[Case] = [
     ("서른 넘은 프리랜서입니다", None, None, E.FREELANCER, set()),
     ("만 31세 경기도 성남 사는 자영업자", 31, "41", E.SELF_EMPLOYED, set()),
     ("경기 광주시에 살아요", None, "41", None, set()),
-    ("광주에서 일하는 직장인", None, "12", E.EMPLOYED, set()),
+    ("광주에서 일하는 직장인", None, None, E.EMPLOYED, set()),
     ("제주 한달살이 말고 제주에 정착하려는 청년", None, "50", None, set()),
     ("대학교 졸업하고 아직 일 구하는 중이에요", None, None, E.UNEMPLOYED, {I.JOBS}),
     ("대학생인데 학자금이랑 생활비가 부담돼요", None, None, None, {I.EDUCATION, I.WELFARE}),

@@ -34,7 +34,7 @@ flowchart LR
 
 ## 4단계 파이프라인
 
-1. 자연어 입력 → 지역·나이·취업상태·관심분야 1차 추출. 나이·시도는 규칙 사전, 취업상태·관심분야는 세션 생성 시 LLM이 enum과 원문 근거 구절로 뽑고 서버가 근거를 검증한 뒤 규칙과 병합(실패·키 없음이면 규칙만, `/v1/candidates`는 규칙만) (근거: `decisions/018`, `019`)
+1. 자연어 입력 → 지역·나이·취업상태·관심분야 1차 추출. 나이·지역은 규칙 사전(시·군·구가 하나면 채우고, 겹치면 `place` 질문, 외국 거주는 시도 질문 생략). 취업상태·관심분야는 세션 생성 시 LLM이 enum과 원문 근거 구절로 뽑고 서버가 근거를 검증한 뒤 규칙과 병합(실패·키 없음이면 규칙만, `/v1/candidates`는 규칙만) (근거: `decisions/018`, `019`, `022`)
 2. 로컬 DB에서 정책 후보군 선별 (30 ~ 50). 시도 없으면 유효 전국만, 가짜 전국(기초·광역 지자체 기관+전국 zip)은 제외 (근거: `decisions/013`, `016`)
 3. 후보군을 가르는 핵심 자격 변수 식별(서버가 기대 제거율로 선정) → 3~5개 역질문(JSON). 시도 미입력이면 `sido`를 맨 앞 고정. 변수·선택지는 서버 고정, `text`만 LLM이 다듬고 실패·키 없음이면 템플릿 유지 (근거: `decisions/008`, `012`, `013`)
 4. 답변으로 최종 후보 확정 → 상위 5건에 LLM이 DB 메타데이터 기반 선정 사유 서술. 공식 URL·마감일·자격 표시는 DB 카드로만 만들고, LLM 실패·키 없음이면 템플릿 사유. `exclude_plcy_nos`로 상위 50 안 다음 장·`has_more` (근거: `decisions/011`, `014`)
@@ -106,7 +106,7 @@ sequenceDiagram
 | `app/services/session_service.py` | 세션 생성(전체 후보로 질문 선정 → 연결 밖 문구화 → INSERT)·조회·답변(선택지 대조, `as_of` 기준 재조회, 덮어쓰기, 선정 사유 캐시 비우기·`answers_revision` 증가) |
 | `app/services/recommendation_service.py` | 최종 후보 상위 5건 선정 사유: 프롬프트 구성, LLM 출력 `plcy_no` 대조·URL/날짜 정리, SQL이 보장하는 자격만 쓰는 템플릿 사유, 세션 캐시(리비전 조건부 저장), `exclude`·`has_more`(상위 50 풀, exclude 시 부분 재사용·미저장), 읽기·LLM·쓰기 분리. 프롬프트 원문은 필드별 상한·설명 중복 제거·압축 JSON (근거: `decisions/011`, `014`, `015`) |
 | `app/llm/client.py` | `LlmClient` 프로토콜과 `OpenAIClient`(Pydantic 구조화 출력, 재시도 포함 전체 시간 한도, 모든 실패를 `LlmError`로 통일, 토큰·지연 로그). `OPENAI_BASE_URL`이 있으면 그 호스트(BAZE 등 OpenAI 호환 게이트웨이). 키가 없으면 `None` |
-| `app/services/query_hints.py` | 자연어 질의에서 지역·취업상태·나이(숫자·한글 수사)·관심분야 규칙 사전 추출 (LLM 미사용), LLM 결과와의 병합(`merge_llm_hints`) |
+| `app/services/query_hints.py` | 자연어 질의에서 지역·취업상태·나이(숫자·한글 수사)·관심분야 규칙 사전 추출 (LLM 미사용). 시·군·구 이름이 하나면 시도·시군구를 채우고, 겹치면 `place` 후보로 남긴다. 외국 거주는 국내 시도 질문을 생략 (근거: `decisions/022`) |
 | `app/services/query_interpretation.py` | 세션 생성 시 LLM이 취업상태·관심분야만 enum+원문 근거 구절로 추출. 취업은 `{status, evidence}` 객체. 근거 없으면 해당 값 버림. 키 없음·실패면 `None`으로 규칙만 사용 (근거: `decisions/018`, `019`, `021`) |
 | `app/core/config.py` | `pydantic-settings` 기반 설정 (CORS 허용 출처, `postgres://`·`sslmode` URL을 asyncpg 형식으로 변환) |
 | `app/core/database.py` | SQLAlchemy async 엔진 (DATABASE_URL 있을 때만 생성). 호출마다 짧은 트랜잭션을 여는 `ConnectionFactory` 타입 (선정 사유 경로의 `get_db_connector`가 사용) |

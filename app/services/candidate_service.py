@@ -190,12 +190,16 @@ def resolve_conditions(
     from_query: list[str] = []
     age, sido, employment = request.age, request.sido_code, request.employment_status
     interests = list(dict.fromkeys(request.interests))
+    sigungu_codes: list[str] = []
     if age is None and hints.age is not None:
         age = hints.age
         from_query.append("age")
     if sido is None and hints.sido_code is not None:
         sido = hints.sido_code
         from_query.append("sido_code")
+    if hints.sigungu_codes and sido == hints.sido_code:
+        sigungu_codes = list(hints.sigungu_codes)
+        from_query.append("sigungu_codes")
     if employment is None and hints.employment_status is not None:
         employment = hints.employment_status
         from_query.append("employment_status")
@@ -208,6 +212,7 @@ def resolve_conditions(
         employment_status=employment,
         interests=interests,
         from_query=from_query,
+        sigungu_codes=sigungu_codes,
     )
 
 

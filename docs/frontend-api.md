@@ -102,7 +102,8 @@ Render 무료 플랜은 약 15분 무요청 후 슬립하며, 깨어날 때 첫 
 
 질문 `variable`은 서버가 고릅니다. 현재 가능 값:
 
-- `sido` — 시도 (`conditions.sido_code`가 없을 때 **첫 칩으로 고정** 삽입. `options.value`는 법정 2자리 코드). **`affected`는 항상 0**(제거율 점수 미사용; 답 후 지역 정책이 합류해 후보가 늘 수 있음). 중요도 정렬·숨김에 `affected`를 쓰지 말 것
+- `sido` — 시도 (`conditions.sido_code`가 없고, 문장에서 지역이 하나로 정해지지 않았고, 외국 거주가 아닐 때 **첫 칩으로 고정** 삽입. `options.value`는 법정 2자리 코드). **`affected`는 항상 0**(제거율 점수 미사용; 답 후 지역 정책이 합류해 후보가 늘 수 있음). 중요도 정렬·숨김에 `affected`를 쓰지 말 것
+- `place` — 같은 지명이 둘 이상일 때만 `sido` 대신 맨 앞. `options.label`은 "전남광주통합특별시" / "경기도 광주시"처럼 구분된 이름. `options.value`는 `시도코드` 또는 `시도코드|시군구코드,...`. 고른 값 그대로 답으로 보내면 된다. `affected`는 0
 - `marriage` — 혼인
 - `school` — 학력
 - `income_bucket` — 본인 연소득 구간

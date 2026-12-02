@@ -1,9 +1,14 @@
-"""자연어 질의에서 지역·취업상태·나이·관심분야를 규칙 사전으로 보조 추출한다. LLM 은 쓰지 않는다."""
+"""자연어 질의에서 지역·취업상태·나이·관심분야를 규칙 사전으로 보조 추출한다. LLM 은 쓰지 않는다.
+
+지역은 시도 키워드와 시·군·구 이름표를 함께 본다. 하나로 정해지면 시도(와 시군구)를 채우고,
+같은 이름이 둘 이상이면 후보를 남겨 역질문으로 고른다. 외국 거주는 국내 지역이 없을 때 표시한다.
+"""
 
 import re
 from dataclasses import dataclass, replace
 from typing import TypeVar
 
+from app.ingest import codes, sigungu
 from app.schemas.candidates import EmploymentStatus, Interest
 
 _V = TypeVar("_V")
@@ -77,11 +82,28 @@ _UNITS = {
 
 
 @dataclass(frozen=True)
+class Place:
+    """문장에서 읽은 지역 하나. 시군구가 있으면 그 코드(시도 전체 코드 포함)를 담는다."""
+
+    sido_code: str
+    label: str
+    sigungu_codes: tuple[str, ...] = ()
+
+    def option_value(self) -> str:
+        if not self.sigungu_codes:
+            return self.sido_code
+        return f"{self.sido_code}|{','.join(self.sigungu_codes)}"
+
+
+@dataclass(frozen=True)
 class QueryHints:
     age: int | None = None
     sido_code: str | None = None
     employment_status: EmploymentStatus | None = None
     interests: tuple[Interest, ...] = ()
+    sigungu_codes: tuple[str, ...] = ()
+    place_choices: tuple[Place, ...] = ()
+    abroad: bool = False
 
 
 def _first_match(text: str, table: dict[str, _V]) -> _V | None:
@@ -118,12 +140,173 @@ def merge_llm_hints(rules: QueryHints, llm: QueryHints | None) -> QueryHints:
     )
 
 
+def _parent_city() -> dict[str, str]:
+    return {
+        district: city
+        for city, districts in sigungu.DISTRICTS.items()
+        for district in districts
+    }
+
+
+def _build_gazetteer() -> dict[str, tuple[Place, ...]]:
+    """지명 → 그 이름을 쓰는 지역. 같은 이름이면 후보가 여러 개다."""
+    bucket: dict[str, list[Place]] = {}
+
+    def add(name: str, place: Place) -> None:
+        if len(name) < 2:
+            return
+        items = bucket.setdefault(name, [])
+        if place not in items:
+            items.append(place)
+
+    for code, name in codes.SIDO.items():
+        add(name, Place(code, name))
+    for alias, code in SIDO_KEYWORDS.items():
+        if alias == "광주":
+            continue
+        add(alias, Place(code, codes.SIDO[code]))
+    add("광주광역시", Place("12", codes.SIDO["12"]))
+    add("광주", Place("12", codes.SIDO["12"]))
+
+    parents = _parent_city()
+    for sido, names in sigungu.SIGUNGU.items():
+        sido_name = codes.SIDO[sido]
+        for code, name in names.items():
+            place = Place(sido, f"{sido_name} {name}", tuple(sigungu.match_codes(code)))
+            add(name, place)
+            if len(name) > 2 and name.endswith(("시", "군", "구")):
+                stem = name[:-1]
+                # 제주처럼 같은 시도의 시군구 없는 별칭과 같으면 줄기를 넣지 않는다.
+                bare_same_sido = any(
+                    item.sido_code == sido and not item.sigungu_codes
+                    for item in bucket.get(stem, [])
+                )
+                if not bare_same_sido:
+                    add(stem, place)
+    # 일반 단어와 겹치는 구 줄기. 수지는 용인 수지로 쓰는 경우가 있어 빼지 않는다.
+    omitted_gu_stems = {"동안", "동남", "서북", "상당", "수정", "청원", "소사"}
+    for code, name in sigungu.DISTRICT_NAMES.items():
+        city = parents[code]
+        sido = city[:2]
+        city_name = sigungu.SIGUNGU[sido][city]
+        label = f"{codes.SIDO[sido]} {city_name} {name}"
+        place = Place(sido, label, (f"{sido}000", city, code))
+        add(name, place)
+        if len(name) > 2 and name.endswith("구") and name[:-1] not in omitted_gu_stems:
+            add(name[:-1], place)
+    return {name: tuple(places) for name, places in bucket.items()}
+
+
+_GAZETTEER = _build_gazetteer()
+_NAMES_BY_LENGTH = tuple(sorted(_GAZETTEER, key=len, reverse=True))
+# "외국인"(국내 거주 외국인)은 외국 거주가 아니다.
+_ABROAD = re.compile(r"해외|국외|외국(?!인)")
+
+
+def _hangul(char: str) -> bool:
+    return "\uac00" <= char <= "\ud7a3"
+
+
+_AFTER_PARTICLE = (
+    "에서",
+    "에선",
+    "으로",
+    "에게",
+    "이랑",
+    "하고",
+    "에",
+    "의",
+    "은",
+    "는",
+    "이",
+    "도",
+    "만",
+    "로",
+    "쪽",
+    "살",
+    "거",
+)
+# 지명 직후 행정 접미. "서울시민"·"서울청년"처럼 이어져도 경계로 본다.
+_AFTER_ADMIN = ("시", "청")
+# "이천만원"·"사천명"은 수이지 지명이 아니다. "만" 조사보다 먼저 가린다.
+_COUNT_AS_NUMBER = frozenset({"이천", "사천"})
+_NUMBER_TAIL = ("만원", "만 원", "원", "명")
+
+
+def _bounded(query: str, start: int, end: int) -> bool:
+    """단어 가운데(퇴사하고 안의 사하)는 지명으로 보지 않는다."""
+    if start > 0 and _hangul(query[start - 1]):
+        return False
+    rest = query[end:]
+    if query[start:end] in _COUNT_AS_NUMBER and rest.startswith(_NUMBER_TAIL):
+        return False
+    if not rest or not _hangul(rest[0]):
+        return True
+    return rest.startswith(_AFTER_PARTICLE) or rest.startswith(_AFTER_ADMIN)
+
+
+def _place_spans(query: str) -> list[tuple[Place, ...]]:
+    occupied = [False] * len(query)
+    found: list[tuple[int, tuple[Place, ...]]] = []
+    for name in _NAMES_BY_LENGTH:
+        start = 0
+        while (idx := query.find(name, start)) >= 0:
+            end = idx + len(name)
+            if not any(occupied[idx:end]) and _bounded(query, idx, end):
+                found.append((idx, _GAZETTEER[name]))
+                occupied[idx:end] = [True] * (end - idx)
+            start = idx + 1
+    found.sort(key=lambda item: item[0])
+    return [places for _, places in found]
+
+
+def _dedupe(places: list[Place]) -> tuple[Place, ...]:
+    seen: list[Place] = []
+    for place in places:
+        if place not in seen:
+            seen.append(place)
+    return tuple(seen)
+
+
+def _resolve_region(query: str) -> tuple[Place | None, tuple[Place, ...], bool]:
+    """하나로 정해지면 Place, 겹치면 후보, 국내 지명이 없고 외국 거주면 abroad."""
+    abroad = _ABROAD.search(query) is not None
+    spans = _place_spans(query)
+    if not spans:
+        return None, (), abroad
+    fixed_sidos = {places[0].sido_code for places in spans if len(places) == 1}
+    narrowed: list[tuple[Place, ...]] = []
+    for places in spans:
+        if len(fixed_sidos) == 1:
+            only = next(iter(fixed_sidos))
+            compatible = tuple(place for place in places if place.sido_code == only)
+            if compatible:
+                places = compatible
+        narrowed.append(places)
+    if any(len(places) != 1 for places in narrowed):
+        choices = _dedupe([place for places in narrowed for place in places])
+        if len(choices) == 1:
+            return choices[0], (), False
+        return None, choices, False
+    chosen = [places[0] for places in narrowed]
+    if len({place.sido_code for place in chosen}) != 1:
+        return None, _dedupe(chosen), False
+    specific = [place for place in chosen if place.sigungu_codes]
+    if not specific:
+        return chosen[0], (), False
+    return min(specific, key=lambda place: (len(place.sigungu_codes), place.label)), (), False
+
+
 def extract_hints(query: str | None) -> QueryHints:
     if not query or not query.strip():
         return QueryHints()
+    place, choices, abroad = _resolve_region(query)
     return QueryHints(
         age=_extract_age(query),
-        sido_code=_first_match(query, SIDO_KEYWORDS),
+        sido_code=place.sido_code if place else None,
+        sigungu_codes=place.sigungu_codes if place else (),
+        place_choices=choices,
+        abroad=abroad,
         employment_status=_first_match(query, EMPLOYMENT_KEYWORDS),
         interests=tuple(
             interest

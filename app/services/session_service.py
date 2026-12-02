@@ -32,6 +32,7 @@ from app.services.candidate_service import (
     resolve_conditions,
     search_candidates,
 )
+from app.services.query_hints import Place, extract_hints
 from app.services.query_interpretation import interpret_query
 from app.services.question_engine import apply_answer, select_questions
 from app.services.question_phrasing import phrase_questions
@@ -70,12 +71,19 @@ def _policy_ids(candidates: CandidateResponse) -> list[str]:
 
 
 async def _fetch_template_questions(
-    connect: ConnectionFactory, conditions: AppliedConditions, today: date
+    connect: ConnectionFactory,
+    conditions: AppliedConditions,
+    today: date,
+    place_choices: Sequence[Place] = (),
+    skip_sido: bool = False,
 ) -> tuple[list[Question], CandidateResponse]:
     async with connect() as conn:
         # 일부 시군구 정책은 정렬상 상위 50 밖에 몰리므로 질문은 전체 후보로 고른다.
         rows = await fetch_policy_rows(conn, conditions, today, limit=None)
-        return select_questions(rows, conditions), build_response(conditions, today, rows)
+        questions = select_questions(
+            rows, conditions, place_choices=place_choices, skip_sido=skip_sido
+        )
+        return questions, build_response(conditions, today, rows)
 
 
 def _phrasing_key(questions: Sequence[Question]) -> list[tuple[str, str, str]]:
@@ -104,12 +112,13 @@ async def create_session(
     입력(id·변수·text)이 같으면 그 결과를 쓰고, 다르면 새 질문으로 다시 문구화한다(느려질 뿐 결과는
     같다). LLM 대기 중에는 DB 연결을 잡지 않는다.
     """
+    region = extract_hints(request.query)
     rule_conditions = resolve_conditions(request)
     hints_task = asyncio.create_task(interpret_query(llm, request.query))
     phrase_task: asyncio.Task[list[Question]] | None = None
     try:
         rule_questions, rule_candidates = await _fetch_template_questions(
-            connect, rule_conditions, today
+            connect, rule_conditions, today, region.place_choices, region.abroad
         )
         phrase_task = asyncio.create_task(phrase_questions(llm, request.query, rule_questions))
         conditions = resolve_conditions(request, await hints_task)
@@ -118,7 +127,7 @@ async def create_session(
             questions = await phrase_task
         else:
             template_questions, candidates = await _fetch_template_questions(
-                connect, conditions, today
+                connect, conditions, today, region.place_choices, region.abroad
             )
             if _phrasing_key(template_questions) == _phrasing_key(rule_questions):
                 questions = _reuse_phrased(template_questions, await phrase_task)

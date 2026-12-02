@@ -175,7 +175,16 @@ def _build_gazetteer() -> dict[str, tuple[Place, ...]]:
             place = Place(sido, f"{sido_name} {name}", tuple(sigungu.match_codes(code)))
             add(name, place)
             if len(name) > 2 and name.endswith(("시", "군", "구")):
-                add(name[:-1], place)
+                stem = name[:-1]
+                # 제주처럼 같은 시도의 시군구 없는 별칭과 같으면 줄기를 넣지 않는다.
+                bare_same_sido = any(
+                    item.sido_code == sido and not item.sigungu_codes
+                    for item in bucket.get(stem, [])
+                )
+                if not bare_same_sido:
+                    add(stem, place)
+    # 일반 단어와 겹치는 구 줄기. 수지는 용인 수지로 쓰는 경우가 있어 빼지 않는다.
+    omitted_gu_stems = {"동안", "동남", "서북", "상당", "수정", "청원", "소사"}
     for code, name in sigungu.DISTRICT_NAMES.items():
         city = parents[code]
         sido = city[:2]
@@ -183,7 +192,7 @@ def _build_gazetteer() -> dict[str, tuple[Place, ...]]:
         label = f"{codes.SIDO[sido]} {city_name} {name}"
         place = Place(sido, label, (f"{sido}000", city, code))
         add(name, place)
-        if len(name) > 2 and name.endswith("구"):
+        if len(name) > 2 and name.endswith("구") and name[:-1] not in omitted_gu_stems:
             add(name[:-1], place)
     return {name: tuple(places) for name, places in bucket.items()}
 
@@ -217,15 +226,23 @@ _AFTER_PARTICLE = (
     "살",
     "거",
 )
+# 지명 직후 행정 접미. "서울시민"·"서울청년"처럼 이어져도 경계로 본다.
+_AFTER_ADMIN = ("시", "청")
+# "이천만원"·"사천명"은 수이지 지명이 아니다. "만" 조사보다 먼저 가린다.
+_COUNT_AS_NUMBER = frozenset({"이천", "사천"})
+_NUMBER_TAIL = ("만원", "만 원", "원", "명")
 
 
 def _bounded(query: str, start: int, end: int) -> bool:
     """단어 가운데(퇴사하고 안의 사하)는 지명으로 보지 않는다."""
     if start > 0 and _hangul(query[start - 1]):
         return False
-    if end >= len(query) or not _hangul(query[end]):
+    rest = query[end:]
+    if query[start:end] in _COUNT_AS_NUMBER and rest.startswith(_NUMBER_TAIL):
+        return False
+    if not rest or not _hangul(rest[0]):
         return True
-    return query[end:].startswith(_AFTER_PARTICLE)
+    return rest.startswith(_AFTER_PARTICLE) or rest.startswith(_AFTER_ADMIN)
 
 
 def _place_spans(query: str) -> list[tuple[Place, ...]]:

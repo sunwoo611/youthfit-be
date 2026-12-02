@@ -175,6 +175,106 @@ def test_ambiguous_place_names(query: str, labels: set[str]):
     assert labels <= {place.label for place in hints.place_choices}
 
 
+@pytest.mark.parametrize("query", ["제주에 정착하려는 청년", "제주에서 카페 창업"])
+def test_jeju_alias_is_the_province_not_jeju_city(query: str):
+    hints = extract_hints(query)
+    assert hints.sido_code == "50"
+    assert hints.sigungu_codes == ()
+    assert hints.place_choices == ()
+
+
+@pytest.mark.parametrize("stem", ["동안", "동남", "서북", "상당", "수정", "청원", "소사"])
+def test_common_district_stems_are_not_places(stem: str):
+    hints = extract_hints(stem)
+    assert hints.sido_code is None
+    assert hints.sigungu_codes == ()
+    assert hints.place_choices == ()
+
+
+def test_resting_duration_is_not_dongan_gu():
+    hints = extract_hints("쉬는 동안")
+    assert hints.sido_code is None
+    assert hints.sigungu_codes == ()
+    assert hints.place_choices == ()
+
+
+def test_dongan_gu_full_name_still_matches():
+    hints = extract_hints("동안구에 살아요")
+    assert hints.sido_code == "41"
+    assert hints.place_choices == ()
+    assert "41173" in hints.sigungu_codes
+
+
+@pytest.mark.parametrize(
+    ("query", "code"),
+    [
+        ("영통에 살아요", "41117"),
+        ("일산동에 살아요", "41285"),
+        ("수지에 살아요", "41465"),
+    ],
+)
+def test_kept_district_stems(query: str, code: str):
+    hints = extract_hints(query)
+    assert hints.sido_code == "41"
+    assert hints.place_choices == ()
+    assert code in hints.sigungu_codes
+
+
+@pytest.mark.parametrize(
+    ("query", "sido", "code"),
+    [
+        ("서울시", "11", None),
+        ("세종시", "36", None),
+        ("서울시민", "11", None),
+        ("서울청년", "11", None),
+        ("수원시청", "41", "41110"),
+        ("분당구청", "41", "41135"),
+        ("서울에서", "11", None),
+        ("서울 사는", "11", None),
+        ("서울특별시", "11", None),
+    ],
+)
+def test_admin_suffix_bounds_place_name(query: str, sido: str, code: str | None):
+    hints = extract_hints(query)
+    assert hints.sido_code == sido
+    assert hints.place_choices == ()
+    if code is None:
+        assert hints.sigungu_codes == ()
+    else:
+        assert code in hints.sigungu_codes
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "이천만원",
+        "이천만 원",
+        "이천원",
+        "이천명",
+        "사천만원",
+        "사천만 원",
+        "사천원",
+        "사천명",
+    ],
+)
+def test_icheon_sacheon_counts_are_not_places(query: str):
+    hints = extract_hints(query)
+    assert hints.sido_code is None
+    assert hints.sigungu_codes == ()
+    assert hints.place_choices == ()
+
+
+@pytest.mark.parametrize(
+    ("query", "sido", "code"),
+    [("이천에 살아요", "41", "41500"), ("사천시", "48", "48240")],
+)
+def test_icheon_and_sacheon_city_names_stay(query: str, sido: str, code: str):
+    hints = extract_hints(query)
+    assert hints.sido_code == sido
+    assert hints.place_choices == ()
+    assert code in hints.sigungu_codes
+
+
 @pytest.mark.parametrize("query", ["외국에 살아요", "해외에 거주해요", "국외에서 지내고 있어요"])
 def test_abroad_phrases_skip_region(query: str):
     hints = extract_hints(query)

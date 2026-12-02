@@ -22,6 +22,7 @@ from app.services.candidate_service import (
     SCHOOL_MATCH,
     is_family_only_name,
 )
+from app.services.query_hints import Place
 
 Row = Mapping[str, Any]
 
@@ -95,7 +96,15 @@ def _answer_sido(value: str) -> dict[str, Any]:
     return {"sido_code": value}
 
 
+def _answer_place(value: str) -> dict[str, Any]:
+    sido, _, rest = value.partition("|")
+    if sido not in codes.SIDO:
+        raise ValueError(f"알 수 없는 시도 코드: {sido}")
+    return {"sido_code": sido, "sigungu_codes": [code for code in rest.split(",") if code]}
+
+
 # 시도는 기대 제거율로 고르지 않고, 미입력이면 맨 앞 고정 삽입한다 (ADR 013).
+# 지명이 겹치면 시도 전체 대신 그 후보만 묻는다 (ADR 022).
 SIDO_VARIABLE = Variable(
     name=QuestionVariable.SIDO,
     text="어느 시도에 사시나요?",
@@ -103,6 +112,15 @@ SIDO_VARIABLE = Variable(
     options=_sido_options,
     keeps=lambda _row, _value: True,
     answer=_answer_sido,
+)
+
+PLACE_VARIABLE = Variable(
+    name=QuestionVariable.PLACE,
+    text="어느 지역을 말씀하신 건가요?",
+    known=lambda c: c.sido_code is not None,
+    options=lambda _: [],
+    keeps=lambda _row, _value: True,
+    answer=_answer_place,
 )
 
 VARIABLES: tuple[Variable, ...] = (
@@ -145,7 +163,9 @@ VARIABLES: tuple[Variable, ...] = (
         answer=lambda value: {"sigungu_codes": sigungu.match_codes(value)},
     ),
 )
-REGISTRY: dict[QuestionVariable, Variable] = {v.name: v for v in (*VARIABLES, SIDO_VARIABLE)}
+REGISTRY: dict[QuestionVariable, Variable] = {
+    v.name: v for v in (*VARIABLES, SIDO_VARIABLE, PLACE_VARIABLE)
+}
 
 
 def removal_score(
@@ -162,10 +182,17 @@ def removal_score(
     return removed / (len(rows) * len(options)), affected
 
 
-def select_questions(rows: Sequence[Row], conditions: AppliedConditions) -> list[Question]:
+def select_questions(
+    rows: Sequence[Row],
+    conditions: AppliedConditions,
+    *,
+    place_choices: Sequence[Place] = (),
+    skip_sido: bool = False,
+) -> list[Question]:
     """아직 모르는 변수를 점수 순으로 최대 MAX_QUESTIONS 개. 기준 미달 변수는 묻지 않는다.
 
     시도가 없으면 점수와 무관하게 시도 질문을 맨 앞에 넣고, 그 자리를 MAX_QUESTIONS 에 포함한다.
+    지명이 둘 이상이면 시도 전체 대신 그 후보만 묻는다. 외국 거주(skip_sido)면 지역을 묻지 않는다.
     시군구는 시도가 이미 있을 때만(옵션 2개 이상) 붙는다.
     """
     scored: list[tuple[float, int, Variable, list[QuestionOption]]] = []
@@ -180,10 +207,16 @@ def select_questions(rows: Sequence[Row], conditions: AppliedConditions) -> list
             scored.append((score, affected, variable, options))
     scored.sort(key=lambda item: item[0], reverse=True)
 
-    need_sido = conditions.sido_code is None
-    limit = MAX_QUESTIONS - 1 if need_sido else MAX_QUESTIONS
+    ask_place = conditions.sido_code is None and len(place_choices) >= 2
+    ask_sido = conditions.sido_code is None and not ask_place and not skip_sido
+    limit = MAX_QUESTIONS - 1 if ask_sido or ask_place else MAX_QUESTIONS
     picked = list(scored[:limit])
-    if need_sido:
+    if ask_place:
+        options = [
+            QuestionOption(value=place.option_value(), label=place.label) for place in place_choices
+        ]
+        picked.insert(0, (0.0, 0, PLACE_VARIABLE, options))
+    elif ask_sido:
         picked.insert(0, (0.0, 0, SIDO_VARIABLE, SIDO_VARIABLE.options(conditions)))
 
     sido_name = codes.SIDO.get(conditions.sido_code or "", "")

@@ -2,6 +2,8 @@
 
 정책 카드(링크·마감일·자격)는 항상 DB 값으로 만들고, LLM 은 사유와 확인할 조건만 쓴다.
 LLM 출력의 plcy_no 는 입력과 대조하고, 사유에 섞인 URL 은 지운다.
+추천 순서(`rank_policies`)는 같은 대조로 상위 후보를 문장과 지원 내용이 가까운 순으로 다시 매긴다.
+자격으로 정책을 빼지 않고, 실패하면 SQL 순서를 그대로 둔다.
 LLM 을 기다리는 동안 DB 연결을 잡지 않도록 읽기와 쓰기를 짧은 트랜잭션 두 개로 나눈다.
 """
 
@@ -55,6 +57,9 @@ MAX_CHECK_POINTS = 3
 SUPPORT_MAX_CHARS = 300
 DESCRIPTION_MAX_CHARS = 200
 CONDITION_TEXT_MAX_CHARS = 400
+# 순서 호출은 후보 상위 POLICY_LIMIT(50)건을 한 번에 넣는다. 사유는 5건이라 지원 내용을
+# 300자까지 쓰지만, 여기서는 관련도만 보면 되므로 그 절반으로 자른다.
+RANK_SUPPORT_MAX_CHARS = 150
 
 SESSIONS = QuestionSession.__table__
 
@@ -111,6 +116,16 @@ SYSTEM_PROMPT = """\
 사용자가 직접 확인할 문장으로 최대 3개 쓴다. 없으면 빈 목록이다.
 """
 
+RANK_SYSTEM_PROMPT = """\
+청년 정책의 표시 순서를 매긴다. 사용자 문장(query)과 정책 카드(JSON)만 본다.
+카드 배열은 지금 표시 순서다.
+
+규칙:
+- 문장과 지원 내용이 가까운 정책을 앞으로 둔다.
+- 문장이 분야를 특정하지 않으면 입력 순서를 유지한다.
+- order 에는 입력된 plcy_no 만 넣고, 각 번호를 한 번씩, 가까운 것부터 쓴다.
+"""
+
 
 class LlmReason(BaseModel):
     """LLM 출력 1건. 길이·개수 제한은 서버가 잘라서 맞추므로 스키마에 걸지 않는다."""
@@ -124,6 +139,12 @@ class LlmReasons(BaseModel):
     items: list[LlmReason]
 
 
+class LlmRank(BaseModel):
+    """추천 순서. 없는 번호·중복·누락은 `apply_rank` 가 맞춘다."""
+
+    order: list[str]
+
+
 _CACHE = TypeAdapter(list[CachedReason])
 
 
@@ -134,6 +155,16 @@ class Target:
     card: PolicyCandidate
     row: Mapping[str, Any]
     text: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class RankCard:
+    """순서 호출에 넣는 짧은 카드. 자격·제외 대상·URL·마감일은 넣지 않는다."""
+
+    plcy_no: str
+    name: str
+    categories: Sequence[str]
+    support_content: str | None
 
 
 @dataclass(frozen=True)
@@ -361,6 +392,77 @@ def clean_text(text: str | None, limit: int) -> str:
     """URL 을 지우고 공백을 하나로 모은 뒤 limit 글자로 자른다."""
     text = _SPACES.sub(" ", _EMPTY_BRACKETS.sub("", _URL.sub("", text or ""))).strip()
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def apply_rank(sql_order: Sequence[str], ranked: Sequence[str]) -> list[str]:
+    """없는 번호와 중복은 버리고, 빠뜨린 번호는 SQL 순서대로 뒤에 붙인다.
+
+    남긴 번호가 없으면 SQL 순서를 그대로 돌려준다. 결과는 항상 SQL 순서의 순열이라
+    후보가 줄지 않는다.
+    """
+    base: list[str] = []
+    allowed: set[str] = set()
+    for plcy_no in sql_order:
+        if plcy_no not in allowed:
+            base.append(plcy_no)
+            allowed.add(plcy_no)
+
+    kept: list[str] = []
+    seen: set[str] = set()
+    for plcy_no in ranked:
+        if plcy_no in allowed and plcy_no not in seen:
+            kept.append(plcy_no)
+            seen.add(plcy_no)
+    dropped = len(ranked) - len(kept)
+    if dropped:
+        logger.info("LLM 추천 순서 %d건을 입력에 없거나 중복이라 버림", dropped)
+    if not kept:
+        return base
+    for plcy_no in base:
+        if plcy_no not in seen:
+            kept.append(plcy_no)
+    return kept
+
+
+def build_rank_prompt(query: str, cards: Sequence[RankCard]) -> str:
+    """세션 문장과 짧은 카드만 넣는다. 자격 판단에 쓸 필드는 넣지 않는다."""
+    payload = {"query": query, "정책": [_rank_facts(card) for card in cards]}
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def _rank_facts(card: RankCard) -> dict[str, Any]:
+    facts: dict[str, Any] = {
+        "plcy_no": card.plcy_no,
+        "정책명": card.name,
+        "분류": [category for category in card.categories if category],
+        "지원 내용": clean_text(card.support_content, RANK_SUPPORT_MAX_CHARS),
+    }
+    return {
+        key: value
+        for key, value in facts.items()
+        if key == "plcy_no" or value not in ("", None, [])
+    }
+
+
+async def rank_policies(
+    llm: LlmClient | None, query: str, cards: Sequence[RankCard]
+) -> tuple[list[str], bool]:
+    """(정책번호 순서, 순서 호출 성공 여부). 사유 작성과는 별도 호출이고 DB 를 잡지 않는다.
+
+    키 없음, 호출·파싱 실패, 목록에 남은 번호가 없으면 SQL 순서와 False.
+    성공이면 `apply_rank` 결과와 True. 순서가 SQL 과 같아도 번호를 남겼으면 성공이다.
+    """
+    sql_order = [card.plcy_no for card in cards]
+    if llm is None or not cards:
+        return apply_rank(sql_order, ()), False
+    try:
+        output, _ = await llm.parse(RANK_SYSTEM_PROMPT, build_rank_prompt(query, cards), LlmRank)
+    except LlmError as exc:
+        logger.warning("추천 순서 LLM 실패, SQL 순서를 사용: %s", exc)
+        return apply_rank(sql_order, ()), False
+    ordered = apply_rank(sql_order, output.order)
+    allowed = set(sql_order)
+    return ordered, any(plcy_no in allowed for plcy_no in output.order)
 
 
 # --- 조건·자격 문구 (프롬프트와 템플릿 공용) ---

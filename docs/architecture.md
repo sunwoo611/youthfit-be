@@ -181,4 +181,5 @@ flowchart LR
 - 2026-11-24: 추천 「더 보기」(`decisions/014`). `exclude_plcy_nos`·`has_more`, 상위 50 풀, exclude 시 부분 캐시 재사용·첫 장 캐시 미파괴
 - 2026-11-24: 선정 사유 프롬프트 경량화(`decisions/015`, `journal/2026-11-24-prompt-slimming.md`). 필드별 원문 상한·설명 중복 제거·압축 JSON으로 입력 토큰 -10.5%, 측정 스크립트 `scripts/measure_reason_prompt.py`
 - 2026-11-28: 광역 기관 가짜 전국 확장(`decisions/016`, `journal/2026-11-28-metro-fake-national.md`). 기관명에 시도명이 있고 전국 zip이면 가짜 전국, 유효 전국 689 → 602건. 내 시도 광역 기관은 `region_scope=sido`
-- 2026-12-04: 추천 순서 재배열(`decisions/023`). SQL 상위 50건을 문장 관련도 순열로 바꾼 뒤 앞 5건 사유. 실패·빈 결과는 SQL 순서, 성공한 순서만 `sessions.recommendations`에 캐시. 응답 필드는 그대로이고 항목 순서는 자격 판정이 아님. 실측 골격 `scripts/measure_rerank.py`, 고정 질의 `scripts/rerank_queries.py` (측정 전)
+- 2026-12-04: 추천 순서 재배열(`decisions/023`). SQL 상위 50건을 문장 관련도 순열로 바꾼 뒤 앞 5건 사유. 실패·빈 결과는 SQL 순서, 성공한 순서만 `sessions.recommendations`에 캐시. 응답 필드는 그대로이고 항목 순서는 자격 판정이 아님. 실측 골격 `scripts/measure_rerank.py`, 고정 질의 `scripts/rerank_queries.py`
+- 2026-12-04: 추천 순서 실측(`journal/2026-12-04-rerank-measurement.md`). 고정 질의 8개, 답 없음, 각 1회. 순서·사유 합 중앙 7.8초, 호출 실패 0/8. 정책 순서는 기록하지 않음

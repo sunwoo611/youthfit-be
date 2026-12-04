@@ -47,5 +47,5 @@ LLM 질의 해석(2026-11-28): 세션 생성 시 취업상태·관심분야를 L
 세션 생성 지연(2026-12-01): 해석과 문구화를 동시에 시작해 같은 시간대 A/B 중앙값 3.1→1.9초(-38%), 해석 뒤 질문이 달라지면 문구화를 다시 함(31%), `docs/decisions/020-concurrent-interpretation-and-phrasing.md`. 019의 "근거 구절 때문에 느려졌다"는 해석은 020에서 정정.
 취업상태 근거 탈락(2026-12-01): `"취업이 안 돼서…"`는 `unemployed`+빈 evidence로 버려지던 것을 `{status, evidence}` 묶음으로 고쳐 개발용 탈락 4→0·취업상태 97→100%, `docs/decisions/021-nested-employment-evidence.md`, `docs/journal/2026-12-01-employment-evidence-drop.md`.
 지역 지명 확정(2026-12-01): 시·군·구 이름이 하나면 시도·시군구를 채우고, 광주처럼 겹치면 `place` 질문만, 외국 거주는 국내 시도 질문을 생략, `docs/decisions/022-place-name-resolution.md`.
-추천 상위 순서 재배열(2026-12-04): SQL 상위 50건을 문장 관련도 순열로 다시 매김(실패 시 SQL 순서, 후보 축소 없음). 성공한 순서는 `sessions.recommendations` JSONB. 응답 필드는 그대로, `docs/decisions/023-recommendation-rerank.md`. 실측 골격 `scripts/measure_rerank.py`(측정 전).
+추천 상위 순서 재배열(2026-12-04): SQL 상위 50건을 문장 관련도 순열로 다시 매김(실패 시 SQL 순서, 후보 축소 없음). 성공한 순서는 `sessions.recommendations` JSONB. 응답 필드는 그대로, `docs/decisions/023-recommendation-rerank.md`. 고정 질의 8개·답 없음·1회 실측은 순서·사유 합 중앙 7.8초(실패 0/8), `docs/journal/2026-12-04-rerank-measurement.md`.
 다음: FE 연동(9주차).

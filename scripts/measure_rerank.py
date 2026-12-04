@@ -5,7 +5,7 @@ OPENAI_API_KEY 와 DATABASE_URL 이 있을 때만 동작한다. 없으면 측정
 세션은 잰 뒤 삭제한다. 답은 제출하지 않고, 세션 생성 LLM(질의 해석·문구화)은 끈다.
 질의는 scripts/rerank_queries.py. 정책 순서는 찍지 않는다.
 나중에 순서를 보더라도 그 결과로 프롬프트를 고치지 않는다.
-이 스크립트는 구현 통과 조건이 아니다. 수치는 측정 전이다.
+이 스크립트는 구현 통과 조건이 아니다. 첫 실측은 docs/journal/2026-12-04-rerank-measurement.md.
 """
 
 import asyncio

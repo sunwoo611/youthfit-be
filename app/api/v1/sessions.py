@@ -107,8 +107,9 @@ async def recommend(
     """답을 반영한 최종 후보 상위 정책과 선정 사유. 링크·마감일·자격은 DB 값이다.
 
     같은 답이면 저장해 둔 사유를 다시 쓴다. LLM 이 없거나 실패하면 템플릿 사유
-    (`reason_source: "template"`)로 응답하고 저장하지 않는다.
-    body.exclude_plcy_nos 가 있으면 이미 본 정책을 빼고 다음 장을 준다.
+    (`reason_source: "template"`)로 응답하고, 그 사유는 저장하지 않는다.
+    표시 순서는 문장 관련도이며 자격 판정이 아니다. 순서 호출이 성공했을 때만 저장한다.
+    body.exclude_plcy_nos 가 있으면 저장된 순서에서 이미 본 정책을 빼고 다음 장을 준다.
     """
     request = body or RecommendationRequest()
     try:

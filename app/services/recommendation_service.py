@@ -2,7 +2,11 @@
 
 정책 카드(링크·마감일·자격)는 항상 DB 값으로 만들고, LLM 은 사유와 확인할 조건만 쓴다.
 LLM 출력의 plcy_no 는 입력과 대조하고, 사유에 섞인 URL 은 지운다.
-LLM 을 기다리는 동안 DB 연결을 잡지 않도록 읽기와 쓰기를 짧은 트랜잭션 두 개로 나눈다.
+추천 순서(`rank_policies`)는 같은 대조로 상위 후보를 문장과 지원 내용이 가까운 순으로 다시 매긴다.
+자격으로 정책을 빼지 않고, 실패하면 SQL 순서를 그대로 둔다.
+성공한 순서는 `sessions.recommendations` 에 남긴다. 예전 캐시는 사유 목록이고,
+새 캐시는 `{"order": [정책번호...], "reasons": [...]}` 이다.
+LLM 을 기다리는 동안 DB 연결을 잡지 않도록 읽기와 쓰기를 짧은 트랜잭션으로 나눈다.
 """
 
 import json
@@ -55,6 +59,9 @@ MAX_CHECK_POINTS = 3
 SUPPORT_MAX_CHARS = 300
 DESCRIPTION_MAX_CHARS = 200
 CONDITION_TEXT_MAX_CHARS = 400
+# 순서 호출은 후보 상위 POLICY_LIMIT(50)건을 한 번에 넣는다. 사유는 5건이라 지원 내용을
+# 300자까지 쓰지만, 여기서는 관련도만 보면 되므로 그 절반으로 자른다.
+RANK_SUPPORT_MAX_CHARS = 150
 
 SESSIONS = QuestionSession.__table__
 
@@ -111,6 +118,16 @@ SYSTEM_PROMPT = """\
 사용자가 직접 확인할 문장으로 최대 3개 쓴다. 없으면 빈 목록이다.
 """
 
+RANK_SYSTEM_PROMPT = """\
+청년 정책의 표시 순서를 매긴다. 사용자 문장(query)과 정책 카드(JSON)만 본다.
+카드 배열은 지금 표시 순서다.
+
+규칙:
+- 문장과 지원 내용이 가까운 정책을 앞으로 둔다.
+- 문장이 분야를 특정하지 않으면 입력 순서를 유지한다.
+- order 에는 입력된 plcy_no 만 넣고, 각 번호를 한 번씩, 가까운 것부터 쓴다.
+"""
+
 
 class LlmReason(BaseModel):
     """LLM 출력 1건. 길이·개수 제한은 서버가 잘라서 맞추므로 스키마에 걸지 않는다."""
@@ -122,6 +139,12 @@ class LlmReason(BaseModel):
 
 class LlmReasons(BaseModel):
     items: list[LlmReason]
+
+
+class LlmRank(BaseModel):
+    """추천 순서. 없는 번호·중복·누락은 `apply_rank` 가 맞춘다."""
+
+    order: list[str]
 
 
 _CACHE = TypeAdapter(list[CachedReason])
@@ -137,6 +160,29 @@ class Target:
 
 
 @dataclass(frozen=True)
+class RankCard:
+    """순서 호출에 넣는 짧은 카드. 자격·제외 대상·URL·마감일은 넣지 않는다."""
+
+    plcy_no: str
+    name: str
+    categories: Sequence[str]
+    support_content: str | None
+
+
+@dataclass(frozen=True)
+class _Pool:
+    """순서와 페이지를 가르기 전 상위 후보. `rows` 는 SQL 순서다."""
+
+    as_of: date
+    revision: int
+    query: str
+    conditions: AppliedConditions
+    rows: Sequence[Mapping[str, Any]]
+    texts: Mapping[str, Mapping[str, Any]]
+    recommendations_raw: Any
+
+
+@dataclass(frozen=True)
 class _Context:
     as_of: date
     revision: int
@@ -145,6 +191,9 @@ class _Context:
     has_more: bool
     persist_cache: bool
     recommendations_raw: Any
+    # 캐시에 남길 순서. 재사용했거나 이번 순서 호출이 성공했을 때만 있다.
+    order: list[str] | None
+    save_order: bool
 
 
 async def recommend(
@@ -155,13 +204,34 @@ async def recommend(
 ) -> RecommendationResponse:
     """없거나 만료된 세션이면 SessionNotFoundError.
 
-    후보 상위 POLICY_LIMIT 안에서 exclude 를 뺀 뒤 최대 RECOMMEND_LIMIT 건과 has_more 를 준다.
-    exclude 가 비어 있을 때만 사유 캐시를 저장·전체 재사용하고, 있으면 plcy_no 별로 부분 재사용만
-    한다.
+    후보 상위 POLICY_LIMIT 을 문장 관련도 순으로 다시 매긴 뒤 exclude 를 빼고
+    최대 RECOMMEND_LIMIT 건과 has_more 를 준다. 순서는 자격 판정이 아니다.
+    exclude 가 비어 있을 때만 캐시를 저장·전체 재사용하고, 있으면 저장 순서에서 잘라
+    plcy_no 별 부분 재사용만 한다. exclude 요청은 순서를 다시 묻지 않는다.
     """
     async with connect() as conn:
-        context = await _read(conn, session_id, exclude_plcy_nos)
+        pool = await _load(conn, session_id)
 
+    sql_order = [row["plcy_no"] for row in pool.rows]
+    reused = cached_order(pool.recommendations_raw, sql_order)
+    save_order = False
+    if exclude_plcy_nos or reused is not None:
+        order = sql_order if reused is None else reused
+    else:
+        order, save_order = await rank_policies(llm, pool.query, _rank_cards(pool))
+
+    targets, has_more = _page(pool, order, exclude_plcy_nos)
+    context = _Context(
+        as_of=pool.as_of,
+        revision=pool.revision,
+        conditions=pool.conditions,
+        targets=targets,
+        has_more=has_more,
+        persist_cache=not exclude_plcy_nos,
+        recommendations_raw=pool.recommendations_raw,
+        order=order if save_order or reused is not None else None,
+        save_order=save_order,
+    )
     reasons = await _resolve_reasons(connect, llm, session_id, context)
 
     return RecommendationResponse(
@@ -184,10 +254,23 @@ async def _resolve_reasons(
     if context.persist_cache:
         cached = cached_reasons(context.recommendations_raw, context.targets)
         if cached is not None:
+            if context.save_order:
+                await _try_save(
+                    connect, session_id, context.revision, _cache_value(context.order, cached)
+                )
             return cached
         reasons, from_llm = await write_reasons(llm, context.conditions, context.targets)
-        if from_llm:
-            await _try_save(connect, session_id, context.revision, reasons)
+        # 템플릿 사유는 저장하지 않아 다음 요청이 다시 시도한다. 순서는 성공분만 남긴다.
+        if context.save_order or from_llm:
+            await _try_save(
+                connect,
+                session_id,
+                context.revision,
+                _cache_value(
+                    context.order if context.save_order or context.order is not None else None,
+                    reasons if from_llm else None,
+                ),
+            )
         return reasons
 
     by_no = cache_by_plcy_no(context.recommendations_raw)
@@ -202,44 +285,65 @@ async def _try_save(
     connect: ConnectionFactory,
     session_id: uuid.UUID,
     revision: int,
-    reasons: Sequence[CachedReason],
+    payload: list[dict[str, Any]] | dict[str, Any],
 ) -> None:
     try:
         async with connect() as conn:
-            saved = await _save(conn, session_id, revision, reasons)
+            saved = await _save(conn, session_id, revision, payload)
     except (OSError, SQLAlchemyError) as exc:
-        # 사유는 이미 만들었으므로 캐시만 포기하고 응답한다.
-        logger.warning("세션 %s 선정 사유 캐시 저장 실패: %s", session_id, type(exc).__name__)
+        # 응답은 이미 만들었으므로 캐시만 포기하고 응답한다.
+        logger.warning("세션 %s 추천 캐시 저장 실패: %s", session_id, type(exc).__name__)
     else:
         if not saved:
-            logger.info("세션 %s 답이 바뀌어 선정 사유를 캐시하지 않음", session_id)
+            logger.info("세션 %s 답이 바뀌어 추천 캐시를 쓰지 않음", session_id)
 
 
-async def _read(
-    conn: AsyncConnection, session_id: uuid.UUID, exclude_plcy_nos: Sequence[str]
-) -> _Context:
+async def _load(conn: AsyncConnection, session_id: uuid.UUID) -> _Pool:
     session = await load_session(conn, session_id)
     conditions = session_conditions(session)
     as_of = session["as_of"]
-    rows = await fetch_policy_rows(conn, conditions, as_of, limit=POLICY_LIMIT)
-    excluded = set(exclude_plcy_nos)
-    remaining = [row for row in rows if row["plcy_no"] not in excluded]
-    selected = remaining[:RECOMMEND_LIMIT]
-    cards = build_response(conditions, as_of, selected).policies.items
-    texts = await _policy_texts(conn, [card.plcy_no for card in cards])
-    targets = [
-        Target(card=card, row=row, text=texts.get(card.plcy_no, {}))
-        for card, row in zip(cards, selected, strict=True)
-    ]
-    return _Context(
+    rows = list(await fetch_policy_rows(conn, conditions, as_of, limit=POLICY_LIMIT))
+    texts = await _policy_texts(conn, [row["plcy_no"] for row in rows])
+    return _Pool(
         as_of=as_of,
         revision=session["answers_revision"],
+        query=session["query"],
         conditions=conditions,
-        targets=targets,
-        has_more=len(remaining) > RECOMMEND_LIMIT,
-        persist_cache=not exclude_plcy_nos,
+        rows=rows,
+        texts=texts,
         recommendations_raw=session["recommendations"],
     )
+
+
+def _rank_cards(pool: _Pool) -> list[RankCard]:
+    cards: list[RankCard] = []
+    for row in pool.rows:
+        text = pool.texts.get(row["plcy_no"], {})
+        cards.append(
+            RankCard(
+                plcy_no=row["plcy_no"],
+                name=row["name"],
+                categories=row["categories"] or [],
+                support_content=text.get("support_content"),
+            )
+        )
+    return cards
+
+
+def _page(
+    pool: _Pool, order: Sequence[str], exclude_plcy_nos: Sequence[str]
+) -> tuple[list[Target], bool]:
+    excluded = set(exclude_plcy_nos)
+    remaining = [plcy_no for plcy_no in order if plcy_no not in excluded]
+    selected_nos = remaining[:RECOMMEND_LIMIT]
+    by_row = {row["plcy_no"]: row for row in pool.rows}
+    selected = [by_row[plcy_no] for plcy_no in selected_nos]
+    cards = build_response(pool.conditions, pool.as_of, selected).policies.items
+    targets = [
+        Target(card=card, row=row, text=pool.texts.get(card.plcy_no, {}))
+        for card, row in zip(cards, selected, strict=True)
+    ]
+    return targets, len(remaining) > RECOMMEND_LIMIT
 
 
 async def _policy_texts(
@@ -260,12 +364,25 @@ async def _policy_texts(
     return {row["plcy_no"]: row for row in result.mappings()}
 
 
+def _reason_payload(raw: Any) -> Any:
+    """사유 목록 원문. 리스트는 예전 캐시, 객체는 reasons. 순서만 있으면 빈 목록."""
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, dict):
+        if "reasons" in raw:
+            return raw["reasons"]
+        if isinstance(raw.get("order"), list):
+            return []
+    return None
+
+
 def cache_by_plcy_no(raw: Any) -> dict[str, CachedReason]:
     """캐시를 plcy_no → 사유로 푼다. 없거나 형식이 틀리면 빈 dict (부분 재사용용)."""
-    if raw is None:
+    payload = _reason_payload(raw)
+    if not payload:
         return {}
     try:
-        return {reason.plcy_no: reason for reason in _CACHE.validate_python(raw)}
+        return {reason.plcy_no: reason for reason in _CACHE.validate_python(payload)}
     except ValidationError:
         logger.warning("선정 사유 캐시 형식이 맞지 않아 다시 만든다")
         return {}
@@ -274,13 +391,15 @@ def cache_by_plcy_no(raw: Any) -> dict[str, CachedReason]:
 def cached_reasons(raw: Any, targets: Sequence[Target]) -> list[CachedReason] | None:
     """캐시가 지금 상위 정책을 모두 덮을 때만 그 순서대로 돌려준다.
 
-    형식이 낡았거나 정책 구성이 바뀌었으면 없는 것으로 보고 다시 만든다.
+    예전 목록과 `{"order", "reasons"}` 객체를 둘 다 읽는다. 형식이 낡았거나
+    정책 구성이 바뀌었으면 없는 것으로 보고 다시 만든다.
     exclude 없는 첫 장에서만 쓴다. exclude 가 있으면 cache_by_plcy_no 부분 재사용.
     """
-    if raw is None:
+    payload = _reason_payload(raw)
+    if payload is None:
         return None
     try:
-        reasons = _CACHE.validate_python(raw)
+        reasons = _CACHE.validate_python(payload)
     except ValidationError:
         logger.warning("선정 사유 캐시 형식이 맞지 않아 다시 만든다")
         return None
@@ -290,8 +409,39 @@ def cached_reasons(raw: Any, targets: Sequence[Target]) -> list[CachedReason] | 
     return [by_no[target.card.plcy_no] for target in targets]
 
 
+def cached_order(raw: Any, sql_order: Sequence[str]) -> list[str] | None:
+    """저장된 순서의 집합이 이번 상위 후보와 같을 때만 그 순열을 돌려준다.
+
+    리스트(예전 사유 캐시)와 집합이 다른 객체는 없는 순서다. 중복은 버리고
+    빠진 번호는 SQL 순으로 채우므로, 집합이 같으면 결과는 항상 순열이다.
+    """
+    if not isinstance(raw, dict):
+        return None
+    order = raw.get("order")
+    if not isinstance(order, list) or any(not isinstance(item, str) for item in order):
+        return None
+    if set(order) != set(sql_order):
+        return None
+    return apply_rank(sql_order, order)
+
+
+def _cache_value(
+    order: Sequence[str] | None, reasons: Sequence[CachedReason] | None
+) -> list[dict[str, Any]] | dict[str, Any]:
+    """순서만 있으면 객체, 사유만 있으면 예전 목록, 둘 다면 한 객체에 담는다."""
+    if order is None:
+        return [reason.model_dump(mode="json") for reason in reasons or []]
+    body: dict[str, Any] = {"order": list(order)}
+    if reasons:
+        body["reasons"] = [reason.model_dump(mode="json") for reason in reasons]
+    return body
+
+
 async def _save(
-    conn: AsyncConnection, session_id: uuid.UUID, revision: int, reasons: Sequence[CachedReason]
+    conn: AsyncConnection,
+    session_id: uuid.UUID,
+    revision: int,
+    payload: list[dict[str, Any]] | dict[str, Any],
 ) -> bool:
     """읽은 뒤 답이 다시 제출됐거나 세션이 만료됐으면 쓰지 않는다."""
     result = await conn.execute(
@@ -301,7 +451,7 @@ async def _save(
             SESSIONS.c.answers_revision == revision,
             SESSIONS.c.expires_at > func.now(),
         )
-        .values(recommendations=[reason.model_dump(mode="json") for reason in reasons])
+        .values(recommendations=payload)
     )
     return result.rowcount == 1
 
@@ -361,6 +511,77 @@ def clean_text(text: str | None, limit: int) -> str:
     """URL 을 지우고 공백을 하나로 모은 뒤 limit 글자로 자른다."""
     text = _SPACES.sub(" ", _EMPTY_BRACKETS.sub("", _URL.sub("", text or ""))).strip()
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def apply_rank(sql_order: Sequence[str], ranked: Sequence[str]) -> list[str]:
+    """없는 번호와 중복은 버리고, 빠뜨린 번호는 SQL 순서대로 뒤에 붙인다.
+
+    남긴 번호가 없으면 SQL 순서를 그대로 돌려준다. 결과는 항상 SQL 순서의 순열이라
+    후보가 줄지 않는다.
+    """
+    base: list[str] = []
+    allowed: set[str] = set()
+    for plcy_no in sql_order:
+        if plcy_no not in allowed:
+            base.append(plcy_no)
+            allowed.add(plcy_no)
+
+    kept: list[str] = []
+    seen: set[str] = set()
+    for plcy_no in ranked:
+        if plcy_no in allowed and plcy_no not in seen:
+            kept.append(plcy_no)
+            seen.add(plcy_no)
+    dropped = len(ranked) - len(kept)
+    if dropped:
+        logger.info("LLM 추천 순서 %d건을 입력에 없거나 중복이라 버림", dropped)
+    if not kept:
+        return base
+    for plcy_no in base:
+        if plcy_no not in seen:
+            kept.append(plcy_no)
+    return kept
+
+
+def build_rank_prompt(query: str, cards: Sequence[RankCard]) -> str:
+    """세션 문장과 짧은 카드만 넣는다. 자격 판단에 쓸 필드는 넣지 않는다."""
+    payload = {"query": query, "정책": [_rank_facts(card) for card in cards]}
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def _rank_facts(card: RankCard) -> dict[str, Any]:
+    facts: dict[str, Any] = {
+        "plcy_no": card.plcy_no,
+        "정책명": card.name,
+        "분류": [category for category in card.categories if category],
+        "지원 내용": clean_text(card.support_content, RANK_SUPPORT_MAX_CHARS),
+    }
+    return {
+        key: value
+        for key, value in facts.items()
+        if key == "plcy_no" or value not in ("", None, [])
+    }
+
+
+async def rank_policies(
+    llm: LlmClient | None, query: str, cards: Sequence[RankCard]
+) -> tuple[list[str], bool]:
+    """(정책번호 순서, 순서 호출 성공 여부). 사유 작성과는 별도 호출이고 DB 를 잡지 않는다.
+
+    키 없음, 호출·파싱 실패, 목록에 남은 번호가 없으면 SQL 순서와 False.
+    성공이면 `apply_rank` 결과와 True. 순서가 SQL 과 같아도 번호를 남겼으면 성공이다.
+    """
+    sql_order = [card.plcy_no for card in cards]
+    if llm is None or not cards:
+        return apply_rank(sql_order, ()), False
+    try:
+        output, _ = await llm.parse(RANK_SYSTEM_PROMPT, build_rank_prompt(query, cards), LlmRank)
+    except LlmError as exc:
+        logger.warning("추천 순서 LLM 실패, SQL 순서를 사용: %s", exc)
+        return apply_rank(sql_order, ()), False
+    ordered = apply_rank(sql_order, output.order)
+    allowed = set(sql_order)
+    return ordered, any(plcy_no in allowed for plcy_no in output.order)
 
 
 # --- 조건·자격 문구 (프롬프트와 템플릿 공용) ---

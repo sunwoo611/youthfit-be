@@ -117,8 +117,42 @@ class FakeLlm:
             await self.on_call()
         if self.error:
             raise LlmError("LLM 호출 시간 초과 (15초)")
+        if schema is svc.LlmRank:
+            policies = json.loads(user).get("정책", [])
+            return svc.LlmRank(order=[policy["plcy_no"] for policy in policies]), USAGE
         assert schema is LlmReasons
         return LlmReasons(items=self.items), USAGE
+
+
+class OrderLlm(FakeLlm):
+    """순서 스키마와 사유 스키마를 나눠 응답한다."""
+
+    def __init__(
+        self, order: list[str], *, rank_error: bool = False, reason_error: bool = False
+    ) -> None:
+        super().__init__(
+            [LlmReason(plcy_no=no, reason=f"사유 {no}", check_points=[]) for no in order]
+        )
+        self.order = order
+        self.rank_error = rank_error
+        self.reason_error = reason_error
+        self.schemas: list[type[BaseModel]] = []
+
+    async def parse(self, system: str, user: str, schema: type[BaseModel]) -> tuple[Any, Usage]:
+        self.prompts.append(user)
+        self.schemas.append(schema)
+        if schema is svc.LlmRank:
+            if self.rank_error:
+                raise LlmError("순서 호출 실패")
+            return svc.LlmRank(order=list(self.order)), USAGE
+        if self.reason_error:
+            raise LlmError("사유 호출 실패")
+        assert schema is LlmReasons
+        return LlmReasons(items=self.items), USAGE
+
+    @property
+    def rank_calls(self) -> int:
+        return self.schemas.count(svc.LlmRank)
 
 
 # --- 텍스트 정리 ---
@@ -379,6 +413,29 @@ def test_prompt_is_compact_json():
     assert prompt == json.dumps(json.loads(prompt), ensure_ascii=False, separators=(",", ":"))
 
 
+# --- 추천 순서 ---
+
+
+def test_apply_rank_drops_unknown_ids_and_duplicates():
+    assert svc.apply_rank(["P1", "P2"], ["P2", "FAKE", "P2", "P1"]) == ["P2", "P1"]
+
+
+def test_apply_rank_appends_missing_ids_in_sql_order():
+    sql = ["P1", "P2", "P3", "P4"]
+
+    ranked = svc.apply_rank(sql, ["P3", "P1"])
+
+    assert ranked == ["P3", "P1", "P2", "P4"]
+    assert set(ranked) == set(sql)
+
+
+def test_apply_rank_empty_output_keeps_sql_order():
+    sql = ["P1", "P2", "P3"]
+
+    assert svc.apply_rank(sql, []) == sql
+    assert svc.apply_rank(sql, ["없는번호", "없는번호"]) == sql
+
+
 # --- 캐시 ---
 
 
@@ -395,6 +452,41 @@ def test_cached_reasons_only_when_they_cover_current_targets():
     assert svc.cached_reasons(None, targets) is None
     assert svc.cached_reasons(stored[:1], targets) is None
     assert svc.cached_reasons([{"plcy_no": "P1"}], targets) is None
+
+
+def test_cached_order_reused_only_when_the_set_matches():
+    sql = ["P1", "P2", "P3"]
+
+    assert svc.cached_order({"order": ["P3", "P1", "P2"]}, sql) == ["P3", "P1", "P2"]
+    assert svc.cached_order({"order": ["P3", "P1", "P1", "P2"]}, sql) == ["P3", "P1", "P2"]
+    assert svc.cached_order({"order": ["P1", "P2"]}, sql) is None
+    assert svc.cached_order({"order": ["P1", "P2", "P9"]}, sql) is None
+    assert svc.cached_order(stored_reason_list(["P1", "P2", "P3"]), sql) is None
+    assert svc.cached_order({"reasons": []}, sql) is None
+    assert svc.cached_order(None, sql) is None
+    assert svc.cached_order({"order": "P1"}, sql) is None
+
+
+def test_cached_reasons_reads_object_form():
+    targets = [_target("P1"), _target("P2")]
+    stored = {
+        "order": ["P2", "P1"],
+        "reasons": stored_reason_list(["P2", "P1"]),
+    }
+
+    assert [r.plcy_no for r in svc.cached_reasons(stored, targets)] == ["P1", "P2"]
+    assert svc.cache_by_plcy_no(stored)["P2"].reason == "사유"
+    assert svc.cached_reasons({"order": ["P1", "P2"]}, targets) is None
+    assert svc.cache_by_plcy_no({"order": ["P1"]}) == {}
+
+
+def stored_reason_list(plcy_nos: list[str]) -> list[dict[str, Any]]:
+    return [
+        CachedReason(plcy_no=no, reason="사유", check_points=[], reason_source="llm").model_dump(
+            mode="json"
+        )
+        for no in plcy_nos
+    ]
 
 
 # --- LLM 호출 ---
@@ -471,11 +563,14 @@ async def test_recommend_returns_db_cards_with_llm_reasons_and_reuses_cache(
     assert item.reason_source is ReasonSource.LLM
     assert item.policy.official_url == "https://a.go.kr"
     assert item.reason == f"사유 {item.policy.plcy_no[2:]}"
-    assert len(await _cache(db_conn, session_id)) == svc.RECOMMEND_LIMIT
+    cached = await _cache(db_conn, session_id)
+    assert [row["plcy_no"] for row in cached["reasons"]] == [
+        item.policy.plcy_no for item in first.items
+    ]
 
     second = await svc.recommend(_connect(db_conn), llm, session_id)
     assert second == first
-    assert len(llm.prompts) == 1
+    assert len(llm.prompts) == 2
 
 
 @pytest.mark.parametrize(
@@ -525,15 +620,17 @@ async def test_answer_resubmission_makes_recommend_write_new_reasons(db_conn: As
     llm.prefix = "새 "
     second = await svc.recommend(_connect(db_conn), llm, session_id)
 
-    assert len(llm.prompts) == 2
-    profiles = [json.loads(prompt)["사용자 조건"] for prompt in llm.prompts]
+    reason_prompts = [prompt for prompt in llm.prompts if "사용자 조건" in json.loads(prompt)]
+    assert len(reason_prompts) == 2
+    profiles = [json.loads(prompt)["사용자 조건"] for prompt in reason_prompts]
     assert "혼인" not in profiles[0]
     assert profiles[1]["혼인"] == "기혼"
     assert {item.reason for item in second.items} == {"새 사유"}
-    assert {reason["reason"] for reason in await _cache(db_conn, session_id)} == {"새 사유"}
+    cached = await _cache(db_conn, session_id)
+    assert {reason["reason"] for reason in cached["reasons"]} == {"새 사유"}
 
     assert await svc.recommend(_connect(db_conn), llm, session_id) == second
-    assert len(llm.prompts) == 2
+    assert len(llm.prompts) == 4
 
 
 @pytest.mark.parametrize(
@@ -590,7 +687,7 @@ async def test_recommend_regenerates_when_cache_is_stale_or_broken(db_conn: Asyn
     result = await svc.recommend(_connect(db_conn), llm, session_id)
 
     assert result.items[0].reason.startswith("새 사유")
-    assert len(llm.prompts) == 1
+    assert len(llm.prompts) == 2
 
 
 async def test_recommend_missing_session_raises_not_found(db_conn: AsyncConnection):
@@ -624,7 +721,7 @@ async def test_recommend_exclude_returns_next_page_without_overwriting_cache(
     first_nos = [item.policy.plcy_no for item in first.items]
     assert first_nos == [f"P-{i:02d}" for i in range(5)]
     cached = await _cache(db_conn, session_id)
-    assert [row["plcy_no"] for row in cached] == first_nos
+    assert [row["plcy_no"] for row in cached["reasons"]] == first_nos
     prompts_after_first = len(llm.prompts)
 
     second = await svc.recommend(_connect(db_conn), llm, session_id, first_nos)
@@ -650,10 +747,136 @@ async def test_recommend_exclude_all_returns_empty(db_conn: AsyncConnection):
 
     assert empty.items == []
     assert empty.has_more is False
-    assert await _cache(db_conn, session_id) is not None
+    cached = await _cache(db_conn, session_id)
+    assert cached is not None
     assert [item.policy.plcy_no for item in first.items] == [
-        row["plcy_no"] for row in await _cache(db_conn, session_id)
+        row["plcy_no"] for row in cached["reasons"]
     ]
+
+
+async def test_recommend_uses_llm_order_and_reuses_it(db_conn: AsyncConnection):
+    session_id = await _session(db_conn)
+    order = [f"P-{i}" for i in range(6, -1, -1)]
+    llm = OrderLlm(order)
+
+    first = await svc.recommend(_connect(db_conn), llm, session_id)
+
+    assert [item.policy.plcy_no for item in first.items] == order[: svc.RECOMMEND_LIMIT]
+    assert json.loads(llm.prompts[0])["query"] == "서울 25살 취준생"
+    cached = await _cache(db_conn, session_id)
+    assert cached["order"] == order
+    assert [row["plcy_no"] for row in cached["reasons"]] == order[: svc.RECOMMEND_LIMIT]
+
+    second = await svc.recommend(_connect(db_conn), llm, session_id)
+    assert second == first
+    assert llm.rank_calls == 1
+    assert llm.schemas.count(LlmReasons) == 1
+
+
+async def test_recommend_upgrades_legacy_reason_list_when_page_set_matches(
+    db_conn: AsyncConnection,
+):
+    """예전 목록의 정책 집합이 새 첫 장과 같으면 사유는 그대로 두고 순서만 붙인다."""
+    session_id = await _session(db_conn)
+    legacy_page = [f"P-{i}" for i in range(svc.RECOMMEND_LIMIT)]
+    await db_conn.execute(
+        update(SESSIONS)
+        .where(SESSIONS.c.id == session_id)
+        .values(recommendations=stored_reason_list(legacy_page))
+    )
+    order = list(reversed(legacy_page)) + ["P-5", "P-6"]
+    llm = OrderLlm(order)
+
+    first = await svc.recommend(_connect(db_conn), llm, session_id)
+
+    assert [item.policy.plcy_no for item in first.items] == order[: svc.RECOMMEND_LIMIT]
+    assert [item.reason for item in first.items] == ["사유"] * svc.RECOMMEND_LIMIT
+    assert llm.rank_calls == 1
+    assert llm.schemas.count(LlmReasons) == 0
+    assert await _cache(db_conn, session_id) == {
+        "order": order,
+        "reasons": stored_reason_list(order[: svc.RECOMMEND_LIMIT]),
+    }
+
+    second = await svc.recommend(_connect(db_conn), llm, session_id)
+    assert second == first
+    assert llm.rank_calls == 1
+    assert llm.schemas.count(LlmReasons) == 0
+
+
+async def test_recommend_rank_failure_keeps_sql_order_and_retries(db_conn: AsyncConnection):
+    session_id = await _session(db_conn)
+    llm = OrderLlm([f"P-{i}" for i in range(7)], rank_error=True)
+
+    first = await svc.recommend(_connect(db_conn), llm, session_id)
+
+    assert [item.policy.plcy_no for item in first.items] == [f"P-{i}" for i in range(5)]
+    cached = await _cache(db_conn, session_id)
+    assert [row["plcy_no"] for row in cached] == [f"P-{i}" for i in range(5)]
+    assert not isinstance(cached, dict)
+
+    await svc.recommend(_connect(db_conn), llm, session_id)
+    assert llm.rank_calls == 2
+    assert llm.schemas.count(LlmReasons) == 1
+
+
+async def test_recommend_keeps_order_when_reasons_are_template(db_conn: AsyncConnection):
+    session_id = await _session(db_conn)
+    order = [f"P-{i}" for i in range(6, -1, -1)]
+    llm = OrderLlm(order, reason_error=True)
+
+    first = await svc.recommend(_connect(db_conn), llm, session_id)
+
+    assert [item.policy.plcy_no for item in first.items] == order[: svc.RECOMMEND_LIMIT]
+    assert {item.reason_source for item in first.items} == {ReasonSource.TEMPLATE}
+    assert await _cache(db_conn, session_id) == {"order": order}
+
+    second = await svc.recommend(_connect(db_conn), llm, session_id)
+    assert [item.policy.plcy_no for item in second.items] == order[: svc.RECOMMEND_LIMIT]
+    assert llm.rank_calls == 1
+    assert llm.schemas.count(LlmReasons) == 2
+
+
+async def test_recommend_exclude_follows_stored_order_without_rerank(db_conn: AsyncConnection):
+    await _insert_policies(
+        db_conn,
+        *(
+            _seoul_wide(f"P-{i:02d}", support_content=f"지원 {i}", apply_url="https://a.go.kr")
+            for i in range(12)
+        ),
+    )
+    created = await create_session(
+        _connect(db_conn), None, SessionCreateRequest(query="서울 25살 취준생"), TODAY
+    )
+    order = [f"P-{i:02d}" for i in range(11, -1, -1)]
+    llm = OrderLlm(order)
+
+    first = await svc.recommend(_connect(db_conn), llm, created.session_id)
+    first_nos = [item.policy.plcy_no for item in first.items]
+    assert first_nos == order[: svc.RECOMMEND_LIMIT]
+    cached = await _cache(db_conn, created.session_id)
+
+    second = await svc.recommend(_connect(db_conn), llm, created.session_id, first_nos)
+
+    assert [item.policy.plcy_no for item in second.items] == order[5:10]
+    assert second.has_more is True
+    assert await _cache(db_conn, created.session_id) == cached
+    assert llm.rank_calls == 1
+
+
+async def test_recommend_exclude_without_stored_order_uses_sql_and_skips_rank(
+    db_conn: AsyncConnection,
+):
+    session_id = await _session(db_conn)
+    llm = OrderLlm([f"P-{i}" for i in range(7)], rank_error=True)
+    first = await svc.recommend(_connect(db_conn), llm, session_id)
+    first_nos = [item.policy.plcy_no for item in first.items]
+    assert first_nos == [f"P-{i}" for i in range(5)]
+
+    second = await svc.recommend(_connect(db_conn), llm, session_id, first_nos)
+
+    assert [item.policy.plcy_no for item in second.items] == ["P-5", "P-6"]
+    assert llm.rank_calls == 1
 
 
 # --- API ---
@@ -696,7 +919,7 @@ async def test_api_returns_db_cards_with_reasons_and_reuses_cache(
 
     again = await client.post(_recommend_url(session_id))
     assert again.json() == body
-    assert len(llm.prompts) == 1
+    assert len(llm.prompts) == 2
 
 
 async def test_api_exclude_returns_next_page(client: AsyncClient, db_conn: AsyncConnection):

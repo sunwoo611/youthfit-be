@@ -416,6 +416,16 @@ def test_prompt_is_compact_json():
 # --- 추천 순서 ---
 
 
+def test_rank_prompt_keeps_order_only_without_a_benefit_form():
+    prompt = svc.RANK_SYSTEM_PROMPT
+
+    kept = "나이·지역·취업 상태만 말하고 받고 싶은 것을 말하지 않았으면 입력 순서를 유지한다."
+    moved = "지원금·돈·현금처럼 받고 싶은 형태를 말했으면, 분야 단어가 없어도"
+    assert kept in prompt
+    assert moved in prompt
+    assert "분야를 특정하지 않으면 입력 순서를 유지한다." not in prompt
+
+
 def test_apply_rank_drops_unknown_ids_and_duplicates():
     assert svc.apply_rank(["P1", "P2"], ["P2", "FAKE", "P2", "P1"]) == ["P2", "P1"]
 

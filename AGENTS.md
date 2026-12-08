@@ -48,4 +48,5 @@ LLM 질의 해석(2026-11-28): 세션 생성 시 취업상태·관심분야를 L
 취업상태 근거 탈락(2026-12-01): `"취업이 안 돼서…"`는 `unemployed`+빈 evidence로 버려지던 것을 `{status, evidence}` 묶음으로 고쳐 개발용 탈락 4→0·취업상태 97→100%, `docs/decisions/021-nested-employment-evidence.md`, `docs/journal/2026-12-01-employment-evidence-drop.md`.
 지역 지명 확정(2026-12-01): 시·군·구 이름이 하나면 시도·시군구를 채우고, 광주처럼 겹치면 `place` 질문만, 외국 거주는 국내 시도 질문을 생략, `docs/decisions/022-place-name-resolution.md`.
 추천 상위 순서 재배열(2026-12-04): SQL 상위 50건을 문장 관련도 순열로 다시 매김(실패 시 SQL 순서, 후보 축소 없음). 성공한 순서는 `sessions.recommendations` JSONB. 응답 필드는 그대로, `docs/decisions/023-recommendation-rerank.md`. 고정 질의 8개·답 없음·1회 실측은 순서·사유 합 중앙 7.8초(실패 0/8), `docs/journal/2026-12-04-rerank-measurement.md`.
+순서 프롬프트가 지원 형태를 반영(2026-12-08): 나이·지역·취업 상태만 있으면 입력 순서 유지, 지원금·돈·현금은 분야 단어 없이도 재배열. 관심분야 필터와 SQL 정렬은 그대로. `docs/decisions/024-benefit-form-rerank.md`. 고정 질의 8개·답 없음·1회에서 상위 5건이 SQL과 다른 질의는 7/8, `docs/journal/2026-12-08-benefit-form-rerank.md`. 이 순서로 프롬프트를 고치지 않는다.
 다음: FE 연동(9주차).

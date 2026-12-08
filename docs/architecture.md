@@ -1,6 +1,6 @@
 # 아키텍처
 
-> 현재 구현 상태: 스키마, 일 배치 적재, 필드 채움률 리포트, 1차 룰 필터 API(`POST /v1/candidates`, 가짜 전국 제외·`region_scope`, 근거: `decisions/013`), 역질문 세션 API(`/v1/sessions`, 서버 선정 변수·선택지 + 시도 미입력 시 `sido` 칩 고정 + LLM 질문 문구화·템플릿 폴백, 답변 반영 재필터, 근거: `decisions/008`, `012`, `013`), 최종 후보 LLM 선정 사유(`POST /v1/sessions/{id}/recommendations`, 템플릿 대체·세션 캐시, `exclude_plcy_nos`·`has_more`로 상위 50 안 「더 보기」, SQL 상위 50건을 문장 관련도 순으로 재배열, 근거: `decisions/011`, `014`, `023`)까지. 추천 대상은 청년 정책만이다(적금 제외, 근거: `decisions/010`).
+> 현재 구현 상태: 스키마, 일 배치 적재, 필드 채움률 리포트, 1차 룰 필터 API(`POST /v1/candidates`, 가짜 전국 제외·`region_scope`, 근거: `decisions/013`), 역질문 세션 API(`/v1/sessions`, 서버 선정 변수·선택지 + 시도 미입력 시 `sido` 칩 고정 + LLM 질문 문구화·템플릿 폴백, 답변 반영 재필터, 근거: `decisions/008`, `012`, `013`), 최종 후보 LLM 선정 사유(`POST /v1/sessions/{id}/recommendations`, 템플릿 대체·세션 캐시, `exclude_plcy_nos`·`has_more`로 상위 50 안 「더 보기」, SQL 상위 50건을 문장 관련도 순으로 재배열, 근거: `decisions/011`, `014`, `023`, `024`)까지. 추천 대상은 청년 정책만이다(적금 제외, 근거: `decisions/010`).
 
 ## 처리 흐름
 
@@ -37,7 +37,7 @@ flowchart LR
 1. 자연어 입력 → 지역·나이·취업상태·관심분야 1차 추출. 나이·지역은 규칙 사전(시·군·구가 하나면 채우고, 겹치면 `place` 질문, 외국 거주는 시도 질문 생략). 취업상태·관심분야는 세션 생성 시 LLM이 enum과 원문 근거 구절로 뽑고 서버가 근거를 검증한 뒤 규칙과 병합(실패·키 없음이면 규칙만, `/v1/candidates`는 규칙만) (근거: `decisions/018`, `019`, `022`)
 2. 로컬 DB에서 정책 후보군 선별 (30 ~ 50). 시도 없으면 유효 전국만, 가짜 전국(기초·광역 지자체 기관+전국 zip)은 제외 (근거: `decisions/013`, `016`)
 3. 후보군을 가르는 핵심 자격 변수 식별(서버가 기대 제거율로 선정) → 3~5개 역질문(JSON). 시도 미입력이면 `sido`를 맨 앞 고정. 변수·선택지는 서버 고정, `text`만 LLM이 다듬고 실패·키 없음이면 템플릿 유지 (근거: `decisions/008`, `012`, `013`)
-4. 답변으로 최종 후보 확정 → SQL 정렬 상위 50건을 문장 관련도 순으로 재배열(실패·키 없음이면 SQL 순서, 후보는 줄이지 않음)한 뒤 상위 5건에 LLM이 DB 메타데이터 기반 선정 사유 서술. 항목 순서는 자격 판정이 아니다. 공식 URL·마감일·자격 표시는 DB 카드로만 만들고, LLM 실패·키 없음이면 템플릿 사유. `exclude_plcy_nos`로 상위 50 안 다음 장·`has_more` (근거: `decisions/011`, `014`, `023`)
+4. 답변으로 최종 후보 확정 → SQL 정렬 상위 50건을 문장 관련도 순으로 재배열(나이·지역·취업 상태만 있으면 입력 순서 유지, 지원금·돈·현금은 분야 단어 없이도 재배열. 실패·키 없음이면 SQL 순서, 후보는 줄이지 않음)한 뒤 상위 5건에 LLM이 DB 메타데이터 기반 선정 사유 서술. 항목 순서는 자격 판정이 아니다. 공식 URL·마감일·자격 표시는 DB 카드로만 만들고, LLM 실패·키 없음이면 템플릿 사유. `exclude_plcy_nos`로 상위 50 안 다음 장·`has_more` (근거: `decisions/011`, `014`, `023`, `024`)
 
 ### 역질문 세션 흐름
 
@@ -116,7 +116,7 @@ sequenceDiagram
 | `app/services/question_engine.py` | 역질문 변수 레지스트리와 기대 제거율 점수, 템플릿 질문 생성, 답 반영. 시도 미입력이면 `sido` 질문을 맨 앞 고정 삽입 (DB·LLM 미사용, 근거: `decisions/008`, `013`) |
 | `app/services/question_phrasing.py` | 세션 생성 시 질문 `text`만 LLM 문구화. id 대조·URL/날짜 정리·템플릿 폴백. 후보·선택지는 프롬프트에 넣지 않음 (근거: `decisions/012`) |
 | `app/services/session_service.py` | 세션 생성(전체 후보로 질문 선정 → 연결 밖 문구화 → INSERT)·조회·답변(선택지 대조, `as_of` 기준 재조회, 덮어쓰기, 선정 사유 캐시 비우기·`answers_revision` 증가) |
-| `app/services/recommendation_service.py` | 최종 후보 선정 사유. SQL 상위 50건을 문장 관련도로 재배열(`apply_rank`, 실패 시 SQL 순서, 후보를 줄이지 않음)한 뒤 exclude 후 상위 5건 사유. 프롬프트 구성, LLM 출력 `plcy_no` 대조·URL/날짜 정리, SQL이 보장하는 자격만 쓰는 템플릿 사유, 세션 캐시(성공한 `order`와 LLM 사유, 리비전 조건부 저장), `exclude`·`has_more`(exclude 시 순서 재호출 없음·부분 재사용·미저장), 읽기·LLM·쓰기 분리. 사유 프롬프트는 필드별 상한·설명 중복 제거·압축 JSON. 순서 카드는 정책번호·정책명·분류·지원 내용 150자 (근거: `decisions/011`, `014`, `015`, `023`) |
+| `app/services/recommendation_service.py` | 최종 후보 선정 사유. SQL 상위 50건을 문장 관련도로 재배열(`apply_rank`, 실패 시 SQL 순서, 후보를 줄이지 않음)한 뒤 exclude 후 상위 5건 사유. 프롬프트 구성, LLM 출력 `plcy_no` 대조·URL/날짜 정리, SQL이 보장하는 자격만 쓰는 템플릿 사유, 세션 캐시(성공한 `order`와 LLM 사유, 리비전 조건부 저장), `exclude`·`has_more`(exclude 시 순서 재호출 없음·부분 재사용·미저장), 읽기·LLM·쓰기 분리. 사유 프롬프트는 필드별 상한·설명 중복 제거·압축 JSON. 순서 카드는 정책번호·정책명·분류·지원 내용 150자. 나이·지역·취업 상태만 있으면 입력 순서 유지, 지원금·돈·현금은 분야 없이도 재배열 (근거: `decisions/011`, `014`, `015`, `023`, `024`) |
 | `app/llm/client.py` | `LlmClient` 프로토콜과 `OpenAIClient`(Pydantic 구조화 출력, 재시도 포함 전체 시간 한도, 모든 실패를 `LlmError`로 통일, 토큰·지연 로그). `OPENAI_BASE_URL`이 있으면 그 호스트(BAZE 등 OpenAI 호환 게이트웨이). 키가 없으면 `None` |
 | `app/services/query_hints.py` | 자연어 질의에서 지역·취업상태·나이(숫자·한글 수사)·관심분야 규칙 사전 추출 (LLM 미사용). 시·군·구 이름이 하나면 시도·시군구를 채우고, 겹치면 `place` 후보로 남긴다. 외국 거주는 국내 시도 질문을 생략 (근거: `decisions/022`) |
 | `app/services/query_interpretation.py` | 세션 생성 시 LLM이 취업상태·관심분야만 enum+원문 근거 구절로 추출. 취업은 `{status, evidence}` 객체. 근거 없으면 해당 값 버림. 키 없음·실패면 `None`으로 규칙만 사용 (근거: `decisions/018`, `019`, `021`) |
@@ -183,3 +183,4 @@ flowchart LR
 - 2026-11-28: 광역 기관 가짜 전국 확장(`decisions/016`, `journal/2026-11-28-metro-fake-national.md`). 기관명에 시도명이 있고 전국 zip이면 가짜 전국, 유효 전국 689 → 602건. 내 시도 광역 기관은 `region_scope=sido`
 - 2026-12-04: 추천 순서 재배열(`decisions/023`). SQL 상위 50건을 문장 관련도 순열로 바꾼 뒤 앞 5건 사유. 실패·빈 결과는 SQL 순서, 성공한 순서만 `sessions.recommendations`에 캐시. 응답 필드는 그대로이고 항목 순서는 자격 판정이 아님. 실측 골격 `scripts/measure_rerank.py`, 고정 질의 `scripts/rerank_queries.py`
 - 2026-12-04: 추천 순서 실측(`journal/2026-12-04-rerank-measurement.md`). 고정 질의 8개, 답 없음, 각 1회. 순서·사유 합 중앙 7.8초, 호출 실패 0/8. 정책 순서는 기록하지 않음
+- 2026-12-08: 순서 프롬프트가 지원 형태를 분야 없이도 반영(`decisions/024`, `journal/2026-12-08-benefit-form-rerank.md`). 나이·지역·취업 상태만 있으면 SQL 순서 유지. 관심분야 필터·SQL 정렬은 그대로. 바뀐 뒤의 화면 순서는 측정 전
